@@ -13,7 +13,7 @@ import time
 from . import __version__
 from .hermes_bridge import inspect_hermes
 
-SUPPORTED_HERMES = '0.22.1'
+SUPPORTED_HERMES = ('0.22.1', '0.23.5')
 
 
 def source_version(root):
@@ -42,8 +42,8 @@ def diagnose(root, home=None, *, source_only=False, require_running=False, now=N
     add('python', 'pass' if sys.version_info >= (3, 11) else 'fail', '需要 Python 3.11+')
     add('platform', 'pass' if os.name == 'posix' else 'fail', '当前支持 Unix 进程内插件')
     version = source_version(root)
-    add('hermes_version', 'pass' if version == SUPPORTED_HERMES else 'fail',
-        f'固定兼容目标 Hermes {SUPPORTED_HERMES}；' + ('版本匹配' if version == SUPPORTED_HERMES else '未匹配，请勿直接启用'))
+    add('hermes_version', 'pass' if version in SUPPORTED_HERMES else 'fail',
+        f'检测到 Hermes {version or "未知"}，支持 {" / ".join(SUPPORTED_HERMES)}；' + ('版本匹配' if version in SUPPORTED_HERMES else '未匹配，请勿直接启用'))
     contract = inspect_hermes(root)
     failed = [x['method'] for x in contract['checks'] if not x['passed']]
     add('host_contract', 'fail' if failed else 'pass',
@@ -53,8 +53,9 @@ def diagnose(root, home=None, *, source_only=False, require_running=False, now=N
             sdk = importlib.metadata.version('lark-oapi')
         except importlib.metadata.PackageNotFoundError:
             sdk = None
-        add('sdk', 'pass' if sdk == '1.7.5' else 'warn' if sdk else 'fail',
-            '已验证 SDK 1.7.5' if sdk == '1.7.5' else '当前解释器未使用已验证 SDK；请在 Hermes 的 Python 环境检查')
+        verified = sdk == '1.7.5' or (version == '0.23.5' and sdk == '1.6.8')
+        add('sdk', 'pass' if verified else 'warn' if sdk else 'fail',
+            f'已验证 SDK {sdk}' if verified else '当前解释器未使用已验证 SDK；请在 Hermes 的 Python 环境检查')
     if home:
         installed = home / 'plugins/moonawn-feishu'
         add('installed_plugin', 'pass' if (installed / 'plugin.yaml').is_file() else 'fail',

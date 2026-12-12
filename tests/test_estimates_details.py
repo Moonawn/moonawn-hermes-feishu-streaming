@@ -63,7 +63,7 @@ class LearningTests(unittest.TestCase):
                 t.finish(success=True)  # never learn the same run twice
                 p=Phase(Identity(Route('a','a','p','c'),name),metrics=frozen,terminal='final')
                 text=json.dumps(render(p),ensure_ascii=False)
-                self.assertIn('耗时参考已积累 1 次',text)
+                self.assertNotIn('耗时参考已积累',text)  # learning receipt stays in metrics, not every completed card
                 self.assertNotIn('预计还需',text)
             row=h.samples('p/m',True)[0]
             self.assertEqual(row['shape'],dict(iteration=2,tools=1,family='compute'))
@@ -82,6 +82,9 @@ class DetailTests(unittest.TestCase):
         restored=Phase.decode(p.encode()); card=render(restored)
         text=json.dumps(card,ensure_ascii=False)
         self.assertIn('exit 7',text); self.assertIn('较早关键调用',text)
+        earlier = next(row for row in card['body']['elements'][-1]['elements'] if row.get('element_id') == 'loop_important')
+        self.assertFalse(earlier['expanded'])
+        self.assertIn('1 失败', earlier['header']['title']['content'])
         self.assertEqual(len(restored.tools),12); self.assertEqual(restored.tool_count,1000)
         self.assertLess(len(text.encode()),10000)
         self.assertNotIn('loop_500',text)

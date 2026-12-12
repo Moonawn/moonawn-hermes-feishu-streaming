@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import Protocol
 from .model import Route
 
@@ -20,7 +21,7 @@ class Unavailable(Exception):
 
 class RateLimited(Rejected):
     def __init__(self, retry_after: float):
-        self.retry_after = max(0.25, min(retry_after, 30))
+        self.retry_after = max(0.25, retry_after) if isfinite(retry_after) else 1.0
 
 
 @dataclass(frozen=True)

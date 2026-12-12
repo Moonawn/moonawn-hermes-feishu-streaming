@@ -16,7 +16,7 @@
 
 正文保持完整，执行过程按需展开。模型、Token、耗时和输出均速集中在底部；需要另一段上下文时，可以切换会话，也可以另开独立话题。
 
-**当前为 `0.3.0rc9` 预发布版，兼容目标为 Hermes 0.22.1。**
+**已发布版本为 `0.3.0rc9`，兼容目标为 Hermes 0.22.1。** 当前源码为 `0.3.0rc10.dev20` 开发预览，新增 Hermes 0.23.5 兼容；Agentloop、多会话与配置边界见 [交互设计说明](docs/interaction-design.md)。
 
 ![Hermes 飞书流式交互：流式答复与独立会话](assets/cover.png)
 
@@ -68,7 +68,7 @@
 
 可直接下载 [预发布安装包与 SHA-256](https://github.com/Moonawn/moonawn-hermes-feishu-streaming/releases/tag/v0.3.0rc9)，按 [安装与回退说明](docs/installation.md) 接入专用测试实例。
 
-从源码构建需要 **Python 3.11+、Unix、Hermes 0.22.1**。运行时为 Python，复用宿主的原生 Feishu SDK、认证与权限。
+从源码构建需要 **Python 3.11+、Unix、Hermes 0.22.1 或 0.23.5**。运行时为 Python，复用宿主的原生 Feishu SDK、认证与权限。
 
 ```sh
 git clone https://github.com/Moonawn/moonawn-hermes-feishu-streaming.git
@@ -77,7 +77,7 @@ python3 scripts/verify.py
 python3 scripts/build_release.py
 ```
 
-产物为 `dist/moonawn-feishu-0.3.0rc9.zip`，附 SHA-256 清单。上面两步验证源码并构建插件包，不会自动接入机器人。
+产物为 `dist/moonawn-feishu-<源码版本>.zip`，附 SHA-256 清单。上面两步验证源码并构建插件包，不会自动接入机器人。
 
 首次使用请按 [安装与回退说明](docs/installation.md) 接入独立测试实例。每进程一个 profile，使用进程内 Python plugin；避免多个流式插件同时接管 Feishu 答复。
 
@@ -92,15 +92,17 @@ python3 scripts/build_release.py
 <details>
 <summary><strong>开发验证与本地预览</strong></summary>
 
-174 项离线测试；CI 覆盖 Python 3.11–3.13，以及固定 Hermes 0.22.1 宿主的插件加载、卸载、原生停止路径和 SDK smoke 检查。
+当前开发源码包含 188 项离线测试，并将历史事故与产品缺口整理为 48 个回归场景。CI 配置覆盖 Python 3.11–3.13，以及固定 Hermes 0.22.1 宿主的插件加载、卸载、原生停止路径和 SDK smoke 检查。
 
 ```sh
-python3 scripts/verify.py
+python3 scripts/verify_regressions.py
 python3 scripts/build_preview.py
 # 用浏览器打开 artifacts/preview.html
 ```
 
 HTML 仅用于离线交互预览，Playwright 脚本用于布局检查，均不参与 Python 插件运行。可选宿主与浏览器验证步骤见 [安装说明](docs/installation.md)。
+
+回归报告输出到 `artifacts/regressions/`，明确区分离线通过、部分覆盖和待实网验证。测试集说明见 [事故回归与实网验收](docs/regression-suite.md)，优化差距见 [技术与体验评估](docs/quality-review.md)。
 
 </details>
 

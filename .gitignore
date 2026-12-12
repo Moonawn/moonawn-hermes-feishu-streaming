@@ -22,6 +22,9 @@
 !/docs/installation.md
 !/docs/acceptance.md
 !/docs/session-experience.md
+!/docs/interaction-design.md
+!/docs/quality-review.md
+!/docs/regression-suite.md
 !/docs/feishu-api-contract.md
 !/docs/release-readme.md
 !/docs/THIRD_PARTY_NOTICES.md
@@ -33,6 +36,7 @@
 !/scripts/build_release.py
 !/scripts/build_preview.py
 !/scripts/verify.py
+!/scripts/verify_regressions.py
 !/scripts/doctor.py
 !/scripts/verify_container.py
 !/scripts/verify_host.py

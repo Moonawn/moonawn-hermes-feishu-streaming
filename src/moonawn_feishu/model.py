@@ -13,6 +13,10 @@ def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+FOOTER_DEFAULT = "standard"
+FOOTER_COMPACT = "compact"
+
+
 class Conflict(ValueError):
     pass
 
@@ -64,10 +68,13 @@ class Phase:
     seq: int = -1
     body: str = ""
     status: str = "thinking"
+    clarify_prompt: str = ""
+    clarify_ack: str = ""
     terminal: str = ""
     tools: dict = field(default_factory=dict)
     metrics: dict = field(default_factory=dict)
     typing: bool = True
+    activity_motion: bool = True
     tool_count: int = 0
     tool_seen: dict = field(default_factory=dict)
     tool_count_capped: bool = False
@@ -88,8 +95,16 @@ class Phase:
     updated_at: float = field(default_factory=time.time)
     archived: bool = False
     preview_retired: bool = False
+    header: dict = field(default_factory=dict)
+    header_layout: int = 3
     # Only bounded ephemeral replay protection; final state is durably frozen.
     seen: OrderedDict = field(default_factory=OrderedDict, repr=False)
+
+    @property
+    def compact_footer(self) -> bool:
+        # Keep this display preference in the existing persisted snapshot so
+        # older versions can still read the phase after a rollback.
+        return self.header.get("footer") == FOOTER_COMPACT
 
     def apply(self, event: Event) -> bool:
         if event.identity != self.identity:
@@ -107,7 +122,7 @@ class Phase:
             return False
         if event.seq <= self.seq:
             return False
-        if event.kind not in {"begin", "snapshot", "status", "tool", "metrics", "final", "cancel", "error"}:
+        if event.kind not in {"begin", "snapshot", "status", "clarify", "tool", "metrics", "final", "cancel", "error"}:
             raise ValueError("unsupported event kind")
         if event.kind == "status" and event.text not in {"thinking", "working", "waiting"}:
             raise ValueError("unsupported status")
@@ -120,9 +135,13 @@ class Phase:
         self.seen[event.event_id] = fingerprint
         if len(self.seen) > 512:
             self.seen.popitem(last=False)
-        if event.kind == "snapshot":
+        if event.kind == "begin" and event.data.get("header") and self.seq == 0:
+            self.header = dict(event.data["header"])
+        elif event.kind == "snapshot":
             self.body = event.text
             self.status = "working"
+        elif event.kind == "clarify":
+            self.clarify_prompt = event.text
         elif event.kind == "status":
             self.status = event.text
         elif event.kind == "metrics":
@@ -136,6 +155,8 @@ class Phase:
                 else:
                     self.tool_count_capped = True
             previous = self.tools.get(event.tool_id, {})
+            if event.tool_state == "running" and previous.get("state") in {"done", "failed"}:
+                return True
             self.tools[event.tool_id] = {**previous, "label": event.text[:160], "state": event.tool_state,
                                          **clean_tool_data(event.data)}
             # Display history is bounded; final body is never cropped.
@@ -152,6 +173,7 @@ class Phase:
                 keep = set(important + keys[-(12 - len(important)):])
                 self.tools = {k: v for k, v in self.tools.items() if k in keep}
         elif event.kind in {"final", "cancel", "error"}:
+            self.clarify_prompt = ""
             self.terminal = event.kind
             if event.kind == "final" or event.kind == "error" and event.text:
                 self.body = event.text
@@ -168,5 +190,9 @@ class Phase:
     @classmethod
     def decode(cls, value: str) -> Phase:
         obj = json.loads(value)
+        # Existing persisted tasks keep their old combined motion setting.
+        # New turns resolve the two preferences independently at admission.
+        obj.setdefault("activity_motion", obj.get("typing", True))
+        obj.setdefault("header_layout", 1)
         raw = obj.pop("identity")
         return cls(identity=Identity(Route(**raw.pop("route")), **raw), **obj)

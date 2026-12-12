@@ -1,0 +1,77 @@
+"""Built-in artwork and native CardKit compositions."""
+from dataclasses import dataclass
+from html import unescape
+from unicodedata import east_asian_width, combining
+
+
+@dataclass(frozen=True)
+class Theme:
+    label: str
+    background: str
+    foreground: str
+    accent: str
+    mark: str
+
+
+THEMES = {
+    "horizon": Theme("地平晨光", "18,45,45", "242,245,231", "243,200,140", "✦"),
+    "lunar": Theme("月相手札", "246,241,229", "68,62,52", "135,110,57", "☾"),
+    "orrery": Theme("黄铜星仪", "34,43,49", "245,232,206", "227,189,123", "✧"),
+    "aurora": Theme("极光帷幕", "27,34,67", "242,239,251", "193,181,241", "✧"),
+    "atlas": Theme("天青星图", "218,232,231", "36,77,83", "139,105,51", "✶"),
+    "eclipse": Theme("双星凌日", "48,33,55", "249,228,220", "242,187,147", "◐"),
+}
+STYLE_LABELS = {"galaxy": "原版星系", **{slug: theme.label for slug, theme in THEMES.items()}}
+
+
+def colors(theme):
+    return {f"cus-{index}": dict.fromkeys(("light_mode", "dark_mode"), f"rgba({rgb},1)")
+            for index, rgb in enumerate((theme.background, theme.foreground, theme.accent))}
+
+
+def column(elements, weight=0):
+    return {"tag": "column", **({"width": "weighted", "weight": weight} if weight else {"width": "auto"}),
+            "vertical_align": "center", "elements": elements}
+
+
+def themed_header(style, title, art_key, badge, *, layout=3):
+    # Title is escaped by the renderer before reaching CardKit Markdown.
+    theme = THEMES[style]
+    label = {"tag": "markdown", "text_size": "notation",
+             "content": f"<font color='cus-2'>{theme.mark}</font>" +
+                        (f"  <font color='cus-1'>**{title}**</font>" if title else "")}
+    picture = {"tag": "img", "img_key": art_key, "alt": {"tag": "plain_text", "content": theme.label},
+               "scale_type": "fit_horizontal", "transparent": True, "preview": False}
+    # v1 is retained so replaying an existing receipt can reproduce its original card.
+    modern = layout >= 2
+    units = sum(2 if east_asian_width(c) in ("W", "F") else 1
+                for c in unescape(title) if not combining(c))
+    separate_title = modern and bool(art_key) and style != "horizon" and units > 10
+    inline_title = bool(title) and not separate_title
+    if not art_key:
+        columns = [column([label], 1), column([badge])]
+    elif style == "horizon":
+        caption = {**label, "content": label["content"] + "   " + badge["content"]}
+        columns = [column([caption, picture], 1)]
+    elif modern and style == "orrery":
+        # IM preserves weighted mode but may normalize the reported numeric weights.
+        crest = column([picture], 1) if layout >= 3 else {**column([picture]), "width": "64px"}
+        text_weight = 4 if layout >= 3 else 1
+        columns = [crest, column([label], text_weight), column([badge])] if inline_title else [crest, column([badge], text_weight)]
+    elif style == "orrery":
+        columns = [column([picture], 1), column([label], 3), column([badge])]
+    elif style == "aurora":
+        columns = [column(([label] if inline_title else []) + [badge], 2 if inline_title or not modern else 0), column([picture], 5)]
+    elif style == "atlas":
+        labels = ([label] if inline_title else []) + [badge]
+        columns = [column([picture], 5), column([{**e, "text_align": "right"} for e in labels], 2 if inline_title or not modern else 0)]
+    elif separate_title:
+        columns = [column([picture], 1), column([badge])]
+    else:
+        columns = [column([label], 2 if inline_title or not modern else 0),
+                   column([picture], 4 if style == "eclipse" else 5 if modern else 6), column([badge])]
+    if separate_title:
+        band = {"tag": "column_set", "flex_mode": "none", "horizontal_spacing": "8px", "columns": columns}
+        columns = [{**column([label, band], 1), "vertical_spacing": "2px"}]
+    return {"tag": "column_set", "element_id": "status", "flex_mode": "none", "columns": columns,
+            "horizontal_spacing": "8px", "padding": "5px 10px 5px 10px", "background_style": "cus-0"}

@@ -9,6 +9,7 @@ import asyncio
 import concurrent.futures
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import wraps
 import inspect
 import logging
@@ -23,8 +24,14 @@ from .runtime import CapacityExceeded, Mailbox, Runtime, Scope
 from .store import Store
 from .telemetry import DurationHistory, TurnTelemetry
 from .tool_display import native_preview, native_outcome, native_action, clean_tool_data
+from .diagnostics import measure
+from .trace import trace_scope
+from .reactions import ProcessingReactions
 
 _dispatch = ContextVar("moonawn_feishu_dispatch", default=None)
+_clarify_call = ContextVar("moonawn_feishu_clarify_call", default=None)
+_clarify_send = ContextVar("moonawn_feishu_clarify_send", default=None)
+_progress_notice = ContextVar("moonawn_feishu_progress_notice", default=None)
 logger = logging.getLogger(__name__)
 
 
@@ -39,11 +46,53 @@ class Dispatch:
     source: object = None
 
 
+def apply_feishu_send_time(event):
+    """Use the original Feishu send instant even when admission crosses midnight."""
+    envelope = getattr(getattr(event, "raw_message", None), "event", None)
+    message = getattr(envelope, "message", None)
+    mid = getattr(event, "message_id", None)
+    if not mid or getattr(message, "message_id", None) != mid:
+        return
+    stamp = str(getattr(message, "create_time", ""))
+    if len(stamp) == 13 and stamp.isascii() and stamp.isdecimal():
+        event.timestamp = datetime.fromtimestamp(int(stamp) / 1000, timezone.utc)
+
+
 def check_signature(function, required):
     params = inspect.signature(function).parameters
     missing = set(required) - set(params)
     if missing:
         raise RuntimeError("unsupported Hermes contract: " + function.__name__ + ": " + ", ".join(sorted(missing)))
+
+
+def install_progress_hook(turn_class):
+    """Identify only the native long-running producer, never classify message text."""
+    original = turn_class._run_agent_notify_long_running
+    check_signature(original, {'disp', 'turn_ctx', '_executor_task_holder'})
+
+    @wraps(original)
+    async def notify(self, disp, turn_ctx, _executor_task_holder):
+        dispatch = _dispatch.get()
+        adapter = self._delivery_adapter_for(turn_ctx.source)
+        if (not dispatch or dispatch.adapter is not adapter or dispatch.native_only
+                or dispatch.scope.session_key != turn_ctx.session_key
+                or dispatch.scope.route.chat != str(turn_ctx.source.chat_id)):
+            return await original(self, disp, turn_ctx, _executor_task_holder)
+        notice = {'dispatch': dispatch, 'scope': dispatch.scope, 'context': turn_ctx, 'ids': set()}
+        token = _progress_notice.set(notice)
+        try:
+            return await original(self, disp, turn_ctx, _executor_task_holder)
+        finally:
+            _progress_notice.reset(token)
+            # A heartbeat that fell back to native sending closes in the
+            # background when this producer exits; never delete any message.
+            adapter._moonawn_finish_progress(notice)
+
+    turn_class._run_agent_notify_long_running = notify
+    def undo():
+        if turn_class._run_agent_notify_long_running is notify:
+            turn_class._run_agent_notify_long_running = original
+    return undo
 
 
 def clean_final(adapter, text):
@@ -66,6 +115,8 @@ class ManagedConsumer:
         dispatch.consumers += 1
         dispatch.consumer = self
         self.scope = dispatch.scope
+        self.source = dispatch.source
+        self._question_ticket = None
         self.mailbox = Mailbox()
         self.stream_deltas_enabled = True
         self._turn_split_delivery = False
@@ -81,15 +132,24 @@ class ManagedConsumer:
         namespace = "\0".join((route.tenant, route.profile, route.chat, owner))
         self.telemetry = TurnTelemetry(DurationHistory(adapter._moonawn.engine.store, namespace), self.scope.turn)
         self._metric_at = 0.0
+        self._metrics_clock = time.monotonic
+        self._metric_activity_at = self._metrics_clock()
+        self._metric_state = self._metric_usage = None
+        self._progress = ""
         self._callback_restore = []
         self._tool_started = {}
         self.host_failed = False
         diagnostics = getattr(adapter, '_moonawn_diagnostics', None)
+        self.trace = None
         if diagnostics:
             diagnostics.consumers += 1
+            self.trace = diagnostics.traces.begin(self.scope.inbound_message_id)
+            diagnostics.traces.associate(self.session.identity.key, self.trace)
+            self.trace.mark('consumer_start')
         controls = getattr(adapter, "_moonawn_controls", None)
         if controls and dispatch.source:
             self.session.phase.typing = controls.typing(dispatch.source)
+            self.session.phase.activity_motion = controls.motion(dispatch.source)
 
     def observe_agent(self, agent):
         # A turn owns exactly one native agent. Delegated/repeated wiring must
@@ -97,6 +157,22 @@ class ManagedConsumer:
         if self.telemetry.agent is not None:
             return
         self.telemetry.attach(agent)
+        native_clarify = getattr(agent, "clarify_callback", None)
+        if callable(native_clarify):
+            @wraps(native_clarify)
+            def clarify(*args, **kwargs):
+                # Hermes owns the wait, reply interpretation, expiry and /stop.
+                # Only its own prompt send may write this consumer's card.
+                ticket = object()
+                token = _clarify_call.set((self, ticket))
+                try:
+                    return native_clarify(*args, **kwargs)
+                finally:
+                    _clarify_call.reset(token)
+                    if self._loop and not self._loop.is_closed():
+                        self._loop.call_soon_threadsafe(self.clear_question, ticket)
+            agent.clarify_callback = clarify
+            self._callback_restore.append((agent, "clarify_callback", native_clarify, clarify))
         def chain(name, observer):
             original = getattr(agent, name, None)
             def callback(*args, **kwargs):
@@ -108,8 +184,14 @@ class ManagedConsumer:
                     observer(*args, **kwargs)
             setattr(agent, name, callback)
             self._callback_restore.append((agent, name, original, callback))
-        chain("step_callback", self.telemetry.step)
+        def step(*args, **kwargs):
+            if self.trace:
+                self.trace.mark('first_model_event')
+            self.telemetry.step(*args, **kwargs)
+        chain("step_callback", step)
         def started(call_id, tool_name, args):
+            if self.trace:
+                self.trace.mark('first_tool')
             self.telemetry.tool(call_id, name=tool_name)
             with self.telemetry.lock:
                 if len(self._tool_started) < 4096:
@@ -139,12 +221,26 @@ class ManagedConsumer:
         if self.session.phase.terminal:
             return
         phase = self.session.phase
-        if not (phase.body or phase.tools or phase.create_attempted or terminal and success):
+        if not (phase.body or phase.tools or self._progress or phase.create_attempted
+                or phase.clarify_prompt or self.telemetry.waiting or terminal and success):
             return  # a silent run must not publish a statistics-only reply
-        now = time.monotonic()
+        now = self._metrics_clock()
+        state, usage = self.telemetry.refresh_state()
+        if state != self._metric_state:
+            self._metric_at = 0  # loop/tool/wait changes never wait for the quiet timer
+            self._metric_activity_at = now
+        elif usage != self._metric_usage:
+            self._metric_at = min(self._metric_at, now + 2)
+            self._metric_activity_at = now
+        self._metric_state, self._metric_usage = state, usage
         if terminal or now >= self._metric_at:
-            self._metric_at = now + 2
+            quiet = now - self._metric_activity_at
+            interval = 10 if quiet >= 30 else 5 if quiet >= 10 else 2
             value = self.telemetry.finish(success=success) if terminal else self.telemetry.snapshot()
+            waiting = phase.clarify_prompt or phase.status == "waiting" or value.get("waiting")
+            self._metric_at = now + (10 if waiting else interval)
+            if self._progress and not terminal:
+                value["progress"] = self._progress
             self.session.emit("metrics", data=value)
 
     @property
@@ -197,6 +293,39 @@ class ManagedConsumer:
         # and response transformations have reached adapter.send.
         self.mailbox.finish(final_text)
 
+    def clear_question(self, ticket):
+        if self._question_ticket is not ticket:
+            return
+        self._question_ticket = None
+        if not self.session.phase.terminal:
+            self.telemetry.waiting = False
+            self.session.emit("clarify", "")
+            self._metric_at = 0
+            self.update_metrics()
+
+    async def show_question(self, ticket, content):
+        from gateway.platforms.base import SendResult
+        from .render import CardBudgetExceeded
+        from dataclasses import replace
+        phase = self.session.phase
+        if phase.terminal or phase.mode != "card" or not self._run_still_current():
+            return SendResult(success=False, error="Inactive clarify card")
+        try:
+            self.session.runtime.engine._render(replace(phase, clarify_prompt=content))
+        except CardBudgetExceeded:
+            return SendResult(success=False, error="Question exceeds card capacity")
+        self._question_ticket = ticket
+        self.telemetry.waiting = True
+        self.session.emit("clarify", content)
+        self._metric_at = 0
+        self.update_metrics()
+        await self.session.queue.drain()
+        if phase.message_id and phase.clarify_ack == digest(content) and not phase.terminal:
+            return SendResult(success=True, message_id=phase.message_id)
+        self.clear_question(ticket)
+        return SendResult(success=False, error="Clarify prompt delivery unconfirmed",
+                          raw_response={"ambiguous": phase.delivery == "unknown"})
+
     def request_reopen_seed(self):
         return None
 
@@ -216,11 +345,21 @@ class ManagedConsumer:
             return False
 
     def _drain_mailbox(self):
-        text, tools, done = self.mailbox.drain()
+        text, tools, done, progress = self.mailbox.drain(include_progress=True)
+        if progress is not None and progress != self._progress:
+            self._progress = progress
+            self._metric_at = 0
+            self._metric_activity_at = self._metrics_clock()
         if text and not self.session.phase.terminal:
             if not any(marker.startswith(text.strip()) for marker in ("NO_REPLY", "[SILENT]")):
+                self._metric_activity_at = self._metrics_clock()
+                self._metric_at = min(self._metric_at, self._metric_activity_at + 2)
+                if self.trace:
+                    self.trace.mark('first_content')
                 self.session.emit("snapshot", text)
         for tool_id, (label, state, data) in tools:
+            self._metric_at = 0
+            self._metric_activity_at = self._metrics_clock()
             self.session.emit("tool", label, tool_id=tool_id, tool_state=state, data=data)
         return done
 
@@ -230,13 +369,18 @@ class ManagedConsumer:
 
     def close_for_approval_prompt(self, placeholder=None, reason="Approval", reopen=False):
         # Native approval/card callbacks keep their ownership; no fake buttons.
-        self.mailbox.tool("approval", "等待你的确认", "running")
         self.telemetry.waiting = True
         future = concurrent.futures.Future()
         future.set_result(True)
         return future
 
     async def finalize_from_host(self, text, *, failed=False):
+        with trace_scope(self.trace):
+            return await self._finalize_from_host(text, failed=failed)
+
+    async def _finalize_from_host(self, text, *, failed=False):
+        if self.trace:
+            self.trace.mark('host_final')
         self._drain_mailbox()
         if not self._run_still_current():
             self.update_metrics(terminal=True)
@@ -250,13 +394,17 @@ class ManagedConsumer:
         if self._before is not None and not self._before_notified:
             self._before_notified = True
             try:
-                result = self._before()
-                if inspect.isawaitable(result):
-                    await result
+                diagnostics = getattr(self.adapter, '_moonawn_diagnostics', None)
+                with measure(diagnostics.record if diagnostics else None, 'before_finalize'):
+                    result = self._before()
+                    if inspect.isawaitable(result):
+                        await result
             except Exception:
                 pass  # typing cleanup is cosmetic, not a delivery obligation
         self.update_metrics(terminal=True, success=not failed)
         started = time.monotonic()
+        if self.trace:
+            self.trace.mark('commit_start')
         try:
             return await self.session.commit(value, failed=failed)
         finally:
@@ -265,6 +413,8 @@ class ManagedConsumer:
                 diagnostics.record('final_delivery', time.monotonic() - started)
 
     async def _cancel_observed(self):
+        if self.trace:
+            self.trace.mark('cancelled')
         started = time.monotonic()
         try:
             await self.session.cancel()
@@ -359,7 +509,10 @@ def install_host_hooks(consumer_module, turn_class, notification_class):
         dispatch.source = source
         token = _dispatch.set(dispatch)
         try:
-            return await original_inner(*args, **kwargs)
+            diagnostics = getattr(adapter, '_moonawn_diagnostics', None)
+            trace = diagnostics.traces.begin(inbound) if diagnostics else None
+            with trace_scope(trace):
+                return await original_inner(*args, **kwargs)
         finally:
             if dispatch.consumer:
                 dispatch.consumer.restore_callbacks()
@@ -438,8 +591,90 @@ def adapter_class(native):
         _moonawn = None
         _moonawn_controls = None
         _moonawn_diagnostics = None
+        _moonawn_reactions = None
+
+        def _moonawn_trace(self, event, *, raw=False):
+            if raw:
+                event = getattr(getattr(event, 'event', None), 'message', None)
+            key = getattr(event, 'message_id', None)
+            return self._moonawn_diagnostics.traces.begin(key) if self._moonawn_diagnostics else None
+
+        def _on_message_event(self, data):
+            trace = self._moonawn_trace(data, raw=True)
+            if trace:
+                trace.mark('received')
+            with trace_scope(trace):
+                return super()._on_message_event(data)
+
+        async def _handle_message_event_data(self, data):
+            trace = self._moonawn_trace(data, raw=True)
+            if trace:
+                trace.mark('loop_enter')
+            with trace_scope(trace), self._moonawn_measure('inbound_decode'):
+                return await super()._handle_message_event_data(data)
+
+        def _moonawn_measure(self, stage):
+            return measure(self._moonawn_diagnostics.record if self._moonawn_diagnostics else None, stage)
+
+        async def _dispatch_inbound_event(self, event):
+            apply_feishu_send_time(event)
+            trace = self._moonawn_trace(event)
+            if trace:
+                trace.mark('normalized')
+            with trace_scope(trace):
+                return await super()._dispatch_inbound_event(event)
+
+        async def get_chat_info(self, chat_id):
+            with self._moonawn_measure('chat_lookup'):
+                return await super().get_chat_info(chat_id)
+
+        async def _resolve_sender_profile(self, sender_id, *, is_bot=False):
+            with self._moonawn_measure('sender_lookup'):
+                return await super()._resolve_sender_profile(sender_id, is_bot=is_bot)
+
+        async def _fetch_message_text(self, message_id):
+            with self._moonawn_measure('quote_lookup'):
+                return await super()._fetch_message_text(message_id)
+
+        async def on_processing_start(self, event):
+            if self._moonawn is None:
+                return await super().on_processing_start(event)
+            if self._moonawn_reactions is None:
+                self._moonawn_reactions = ProcessingReactions()
+            parent = super().on_processing_start
+            trace = self._moonawn_trace(event)
+            async def start():
+                with trace_scope(trace), self._moonawn_measure('processing_start'):
+                    await parent(event)
+            self._moonawn_reactions.start(event.message_id, start)
+
+        async def on_processing_complete(self, event, outcome):
+            if self._moonawn is None:
+                return await super().on_processing_complete(event, outcome)
+            if self._moonawn_reactions is None:
+                self._moonawn_reactions = ProcessingReactions()
+            parent = super().on_processing_complete
+            trace = self._moonawn_trace(event)
+            async def complete():
+                with trace_scope(trace), self._moonawn_measure('processing_complete'):
+                    await parent(event, outcome)
+            self._moonawn_reactions.complete(event.message_id, complete)
+
+        async def handle_message(self, event):
+            trace = self._moonawn_trace(event)
+            if trace:
+                trace.mark('native_dispatch')
+            with trace_scope(trace):
+                return await super().handle_message(event)
 
         async def _handle_message_with_guards(self, event):
+            trace = self._moonawn_trace(event)
+            if trace:
+                trace.mark('guard_enter')
+            with trace_scope(trace):
+                return await self._moonawn_handle_guard(event)
+
+        async def _moonawn_handle_guard(self, event):
             # The native per-chat guard can be held by a slow inline command
             # reply in another topic. /stop must reach native admission without
             # waiting for that unrelated I/O. All identity/ACL/session checks
@@ -464,7 +699,9 @@ def adapter_class(native):
                 raise Conflict("multiplexed profiles require separate delivery runtimes")
             route = Route(self._app_id, self._app_id, self._moonawn_profile, str(source.chat_id),
                           str(getattr(source, "thread_id", None) or ""), str(anchor or ""))
-            return Scope(route, str(session_key), str(inbound_id))
+            controls = getattr(self, "_moonawn_controls", None)
+            header = controls.display_snapshot(source) if controls else None
+            return Scope(route, str(session_key), str(inbound_id), header)
 
         async def _send_uploaded_key(self, *, chat_id, reply_to, metadata, caption,
                                      key_msg_type, key_payload, media_tag):
@@ -494,9 +731,13 @@ def adapter_class(native):
                     store = Store(self._moonawn_home / "moonawn-feishu" / "delivery.db")
                     transport = FeishuTransport(store, LarkSDKWire(self._client, self._run_blocking),
                                                 tenant=self._app_id, bot=self._app_id, profile=self._moonawn_profile)
-                    from .activity_asset import prepare_ripple
-                    ripple_key = await prepare_ripple(store, transport.wire, transport.binding)
-                    self._moonawn = Runtime(Engine(store, transport, ripple_key=ripple_key))
+                    from .activity_asset import prepare_galaxy, prepare_masthead, prepare_ripple
+                    ripple_key, masthead_key, galaxy_key = await asyncio.gather(
+                        prepare_ripple(store, transport.wire, transport.binding),
+                        prepare_masthead(store, transport.wire, transport.binding),
+                        prepare_galaxy(store, transport.wire, transport.binding),
+                    )
+                    self._moonawn = Runtime(Engine(store, transport, ripple_key=ripple_key, masthead_key=masthead_key, galaxy_key=galaxy_key))
                     from .controls import ControlService
                     self._moonawn_controls = ControlService(self, store, transport)
                     self._moonawn.compact()
@@ -504,6 +745,8 @@ def adapter_class(native):
                     from .diagnostics import Diagnostics, runtime_facts
                     self._moonawn_diagnostics = Diagnostics(
                         self._moonawn_home / 'moonawn-feishu' / 'health.json', lambda: runtime_facts(self))
+                    store.observe = transport.wire.observe = self._moonawn.engine.observe = self._moonawn_diagnostics.record
+                    self._moonawn.engine.trace_for = self._moonawn_diagnostics.traces.find
                     self._moonawn_diagnostics.start()
                 except Exception:
                     self._moonawn = None
@@ -520,6 +763,9 @@ def adapter_class(native):
                         if self._moonawn_controls:
                             await self._moonawn_controls.close()
                         await self._moonawn.close()
+                        if self._moonawn_reactions:
+                            await self._moonawn_reactions.close()
+                            self._moonawn_reactions = None
                     finally:
                         if self._moonawn_diagnostics:
                             await self._moonawn_diagnostics.close()
@@ -551,9 +797,15 @@ def adapter_class(native):
             # model turns need the independent streaming delivery lifecycle.
             command = getattr(event, "get_command", lambda: None)()
             token = _dispatch.set(Dispatch(self, scope, source=event.source, native_only=bool(command)))
+            trace = self._moonawn_trace(event)
+            if trace:
+                trace.mark('background_start')
             try:
-                return await super()._process_message_background(event, session_key)
+                with trace_scope(trace):
+                    return await super()._process_message_background(event, session_key)
             finally:
+                if trace:
+                    trace.mark('background_end')
                 _dispatch.reset(token)
 
         async def _handle_card_action_event(self, data):
@@ -564,8 +816,59 @@ def adapter_class(native):
                 return
             return await super()._handle_card_action_event(data)
 
+        async def send_clarify(self, chat_id, question, choices, clarify_id, session_key, metadata=None):
+            # Use the host's own localized text, numbering and capture registration.
+            # A shared multi-user session keeps its native prompt/recipient policy.
+            from gateway.session import is_shared_multi_user_session
+            from tools.clarify_gateway import get_pending_for_session
+            call = _clarify_call.get()
+            consumer = call[0] if call else None
+            thread = str((metadata or {}).get("thread_id") or "")
+            bind = (consumer is not None and consumer.adapter is self and consumer.source is not None
+                    and consumer.scope.session_key == session_key and consumer.scope.route.chat == str(chat_id)
+                    and consumer.scope.route.thread == thread and consumer._run_still_current())
+            if bind:
+                config = getattr(self._moonawn_controls.host, "config", None)
+                pending = get_pending_for_session(session_key, include_choice_prompts=True)
+                bind = (getattr(pending, "clarify_id", None) == clarify_id and not is_shared_multi_user_session(
+                    consumer.source, group_sessions_per_user=getattr(config, "group_sessions_per_user", True),
+                    thread_sessions_per_user=getattr(config, "thread_sessions_per_user", False)))
+            token = _clarify_send.set(call if bind else None)
+            try:
+                return await super().send_clarify(chat_id=chat_id, question=question, choices=choices,
+                                                  clarify_id=clarify_id, session_key=session_key, metadata=metadata)
+            finally:
+                _clarify_send.reset(token)
+
         async def send(self, chat_id, content, reply_to=None, metadata=None):
+            call = _clarify_send.get()
+            if call and call[0].adapter is self and call[0].scope.route.chat == str(chat_id):
+                return await call[0].show_question(call[1], content)
             dispatch = _dispatch.get()
+            notice = _progress_notice.get()
+            if (self._moonawn is not None and notice and dispatch is notice['dispatch']
+                    and dispatch.adapter is self and not dispatch.native_only
+                    and dispatch.scope == notice['scope'] and dispatch.scope.route.chat == str(chat_id)):
+                consumer = dispatch.consumer
+                holders = getattr(notice['context'], 'stream_consumer_holder', ())
+                if (isinstance(consumer, ManagedConsumer) and holders and holders[0] is consumer
+                        and consumer.scope == notice['scope']):
+                    from gateway.platforms.base import SendResult
+                    phase = consumer.session.phase
+                    if (not phase.terminal and phase.mode == 'card' and phase.delivery == 'pending'
+                            and not phase.message_id and not phase.create_attempted and consumer._run_still_current()):
+                        # The host has elected to speak. Start this reply's existing writer,
+                        # even if the model has yet to emit public text or a tool call.
+                        consumer.session.queue.schedule()
+                        await consumer.session.queue.drain()
+                    if (phase.terminal or (phase.message_id and phase.mode == 'card'
+                            and phase.delivery not in {'attention', 'withdrawn'})):
+                        return SendResult(success=True)
+                result = await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
+                if getattr(result, 'success', False) and getattr(result, 'message_id', None):
+                    if len(notice['ids']) < 8:
+                        notice['ids'].add(str(result.message_id))
+                return result
             if (self._moonawn is None or dispatch is None or dispatch.adapter is not self or dispatch.native_only
                     or dispatch.scope.route.chat != chat_id or not (metadata or {}).get("notify")):
                 return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
@@ -588,6 +891,19 @@ def adapter_class(native):
             return SendResult(success=confirmed, message_id=reply.phase.message_id or None,
                               error=None if confirmed else "Delivery retained by Moonawn; receipt reconciliation pending",
                               raw_response={"moonawn_delivery_owner": reply.identity.key})
+
+        def _moonawn_finish_progress(self, notice):
+            if not notice['ids']:
+                return
+            if self._moonawn_reactions is None:
+                self._moonawn_reactions = ProcessingReactions()
+            chat = notice['scope'].route.chat
+            ids = tuple(notice['ids'])
+            async def finish():
+                for message in ids:
+                    await super(MoonawnFeishuAdapter, self).edit_message(
+                        chat, message, '此进度提示已结束；后续状态与结果请查看本话题回复。')
+            self._moonawn_reactions.complete('progress:' + notice['scope'].turn, finish)
 
         def _send_retry_is_final(self, result):
             raw = getattr(result, "raw_response", None)
@@ -642,6 +958,13 @@ def register(ctx):
     check_signature(feishu.FeishuAdapter._process_message_background, {"event", "session_key"})
     check_signature(feishu.FeishuAdapter._handle_message_with_guards, {"event"})
     check_signature(feishu.FeishuAdapter.handle_message, {"event"})
+    for method, params in {
+        '_on_message_event': {'data'}, '_handle_message_event_data': {'data'},
+        '_dispatch_inbound_event': {'event'}, 'get_chat_info': {'chat_id'},
+        '_resolve_sender_profile': {'sender_id', 'is_bot'}, '_fetch_message_text': {'message_id'},
+        'on_processing_start': {'event'}, 'on_processing_complete': {'event', 'outcome'},
+    }.items():
+        check_signature(getattr(feishu.FeishuAdapter, method), params)
     check_signature(feishu.FeishuAdapter._record_delivery_obligation,
                     {"event", "session_key", "text_content", "delivery_adapter", "is_ephemeral_response"})
     check_signature(feishu.FeishuAdapter._send_retry_is_final, {"result"})
@@ -649,6 +972,7 @@ def register(ctx):
                     {"chat_id", "reply_to", "metadata", "caption", "key_msg_type", "key_payload", "media_tag"})
     replacement = adapter_class(feishu.FeishuAdapter)
     undo = install_host_hooks(stream_consumer, GatewayTurnMixin, GatewayNotificationsMixin)
+    undo_progress = None
     undo_features = None
 
     class Registration:
@@ -660,6 +984,7 @@ def register(ctx):
             return ctx.register_platform(**kwargs)
 
     try:
+        undo_progress = install_progress_hook(GatewayTurnMixin)
         from gateway.run_turn_runner import TurnRunner
         from gateway.slash_commands_session import GatewaySessionCommandsMixin
         from gateway.run_busy import GatewayBusySessionMixin
@@ -668,10 +993,13 @@ def register(ctx):
         feishu.register(Registration())
         def unload():
             undo_features()
+            undo_progress()
             undo()
         ctx.on_unload(unload)
     except Exception:
         if undo_features:
             undo_features()
+        if undo_progress:
+            undo_progress()
         undo()
         raise

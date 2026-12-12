@@ -11,12 +11,14 @@ import threading
 
 from .model import Phase, digest
 from dataclasses import asdict
+from .diagnostics import measure
 
 APPLICATION_ID = 0x4D4F4F4E
 
 
 class Store:
     def __init__(self, path: Path):
+        self.observe = None
         self.path = Path(path)
         if self.path.is_symlink():
             raise ValueError("journal must not be a symlink")
@@ -45,29 +47,31 @@ class Store:
         self.db.commit()
 
     def save(self, phase: Phase):
-        with self._mutex, self.db:
+        with measure(self.observe, 'store_write'), self._mutex, self.db:
             self.db.execute("INSERT INTO phases VALUES (?,?) ON CONFLICT(key) DO UPDATE SET state=excluded.state",
                             (phase.identity.key, phase.encode()))
 
     def all(self) -> list[Phase]:
-        with self._mutex:
-            return [Phase.decode(row[0]) for row in self.db.execute("SELECT state FROM phases")]
+        with measure(self.observe, 'store_read'), self._mutex:
+            return [Phase.decode(row[0]) for row in self.db.execute("SELECT state FROM phases ORDER BY rowid")]
 
     def operation(self, key: str) -> dict | None:
-        with self._mutex:
-            row = self.db.execute("SELECT state FROM operations WHERE key=?", (key,)).fetchone()
-        return json.loads(row[0]) if row else None
+        with measure(self.observe, 'store_read'):
+            with self._mutex:
+                row = self.db.execute("SELECT state FROM operations WHERE key=?", (key,)).fetchone()
+            return json.loads(row[0]) if row else None
 
     def save_operation(self, key: str, state: dict):
-        with self._mutex, self.db:
+        with measure(self.observe, 'store_write'), self._mutex, self.db:
             self.db.execute("INSERT INTO operations VALUES (?,?) ON CONFLICT(key) DO UPDATE SET state=excluded.state",
                             (key, json.dumps(state, ensure_ascii=False, sort_keys=True)))
 
     def save_operations(self, records: dict):
         """Publish a panel and all its capabilities in one durable transaction."""
-        rows = [(key, json.dumps(value, ensure_ascii=False, sort_keys=True)) for key, value in records.items()]
-        with self._mutex, self.db:
-            self.db.executemany("INSERT INTO operations VALUES (?,?) ON CONFLICT(key) DO UPDATE SET state=excluded.state", rows)
+        with measure(self.observe, 'store_write'):
+            rows = [(key, json.dumps(value, ensure_ascii=False, sort_keys=True)) for key, value in records.items()]
+            with self._mutex, self.db:
+                self.db.executemany("INSERT INTO operations VALUES (?,?) ON CONFLICT(key) DO UPDATE SET state=excluded.state", rows)
 
     def compact(self, *, before: float) -> int:
         """Drop old confirmed content, retaining identity/hash receipts for deduplication.

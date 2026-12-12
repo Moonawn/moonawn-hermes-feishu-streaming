@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict, dataclass, replace
+from email.utils import parsedate_to_datetime
 import json
 import logging
 import time
@@ -17,6 +18,7 @@ import uuid
 from .model import Conflict, Route, digest
 from .render import body_text
 from .store import Store
+from .diagnostics import measure
 from .transport import Observation, RateLimited, Ref, Rejected, Unavailable, UnknownOutcome
 
 logger = logging.getLogger(__name__)
@@ -37,6 +39,19 @@ class LarkSDKWire:
     """Use the native adapter's SDK identity and managed blocking executor."""
     def __init__(self, client, run_blocking):
         self.client, self.run_blocking = client, run_blocking
+        self.observe = None
+
+    async def _call(self, function, request):
+        from .diagnostics import measure, observe
+        queued = time.perf_counter()
+
+        def invoke():
+            observe(self.observe, 'sdk_queue', time.perf_counter() - queued)
+            with measure(self.observe, 'sdk_request'):
+                return function(request)
+
+        with measure(self.observe, 'sdk_roundtrip'):
+            return await self.run_blocking(invoke)
 
     async def request(self, method, path, body=None):
         import lark_oapi as lark
@@ -44,7 +59,7 @@ class LarkSDKWire:
                    .uri(path).token_types({lark.AccessTokenType.TENANT}))
         if body is not None:
             builder = builder.body(body)
-        response = await self.run_blocking(self.client.request, builder.build())
+        response = await self._call(self.client.request, builder.build())
         raw = response.raw
         data = json.loads(raw.content)
         return HTTPResult(raw.status_code, data, dict(raw.headers or {}))
@@ -54,7 +69,7 @@ class LarkSDKWire:
         from lark_oapi.api.im.v1 import CreateImageRequest, CreateImageRequestBody
         request = CreateImageRequest.builder().request_body(
             CreateImageRequestBody.builder().image_type("message").image(BytesIO(data)).build()).build()
-        response = await self.run_blocking(self.client.im.v1.image.create, request)
+        response = await self._call(self.client.im.v1.image.create, request)
         if not response.success() or not response.data or not response.data.image_key:
             raise ValueError("activity image upload failed")
         return response.data.image_key
@@ -82,6 +97,14 @@ class FeishuTransport:
             raise Conflict("thread delivery requires an explicit reply anchor")
 
     async def _request(self, method, path, body=None):
+        stage = ('api_readback' if method == 'GET' else
+                 'api_seal' if path.endswith('/settings') else
+                 'api_create' if method == 'POST' and path.endswith('/cards') else
+                 'api_send' if method == 'POST' else 'api_update')
+        with measure(getattr(self.wire, 'observe', None), stage):
+            return await self._request_impl(method, path, body)
+
+    async def _request_impl(self, method, path, body=None):
         started = time.monotonic()
         try:
             response = await asyncio.wait_for(self.wire.request(method, path, body), self.timeout)
@@ -97,13 +120,20 @@ class FeishuTransport:
         logger.info("Feishu %s status=%s code=%s elapsed_ms=%d", method, response.status,
                     code, int((time.monotonic() - started) * 1000))
         if response.status == 429 or code in {230020, 200810, 99991400}:
+            value = next((v for k, v in (response.headers or {}).items() if k.lower() == "retry-after"), "1")
             try:
-                delay = float((response.headers or {}).get("retry-after", "1"))
+                delay = float(value)
             except (TypeError, ValueError):
-                delay = 1.0
+                try:
+                    delay = parsedate_to_datetime(value).timestamp() - self.clock()
+                except (ValueError, TypeError, OverflowError):
+                    delay = 1.0
             raise RateLimited(delay)
         if response.status >= 500 or code == 230049:
             raise UnknownOutcome("server result unresolved")
+        if code == 99992354 and path.startswith("/open-apis/im/v1/messages/") and (
+                method == "GET" or method == "POST" and path.endswith("/reply")):
+            raise Unavailable("original message no longer available")
         if response.status in {401, 403, 404} or code in {
             200740, 200750, 300311, 230002, 230011, 230013, 230017, 230018,
             230019, 230022, 230027, 230028, 230035, 230038, 230050, 230110,
@@ -192,6 +222,8 @@ class FeishuTransport:
             raise UnknownOutcome("send ACK omitted message ID")
         if data.get("chat_id") and data["chat_id"] != route.chat:
             raise Conflict("send receipt belongs to another chat")
+        if data.get("thread_id") and data["thread_id"] != route.thread:
+            raise Conflict("send receipt belongs to another topic")
         return data["message_id"]
 
     async def create(self, route, card, request_key):

@@ -7,17 +7,29 @@ import time
 from dataclasses import replace
 
 from .model import Conflict, Event, Identity, Phase, Route, digest
-from .render import CardBudgetExceeded, chunks, fingerprint, render, structure_fingerprint, feishu_markdown_projection
+from .render import (CardBudgetExceeded, body_text, chunks, feishu_markdown_projection, fingerprint,
+                     public_snapshot, render, structure_fingerprint)
 from .store import Store
+from .diagnostics import measure, observe
+from .trace import trace_scope, current_trace
 from .transport import Observation, RateLimited, Ref, Rejected, Transport, Unavailable, UnknownOutcome
 
 
 class Engine:
-    def __init__(self, store: Store, transport: Transport, *, clock=time.time, ripple_key=""):
+    def __init__(self, store: Store, transport: Transport, *, clock=time.time, ripple_key="", masthead_key="", galaxy_key=""):
         self.store, self.transport, self.clock = store, transport, clock
         self.phases = {p.identity.key: p for p in store.all()}
         self._locks = {}
+        self._live_previews = set()  # creation ACKs observed by this process only
         self.ripple_key = ripple_key
+        self.masthead_key = masthead_key
+        self.galaxy_key = galaxy_key
+        self.observe = None
+        self.trace_for = None
+
+    def _render(self, phase):
+        with measure(self.observe, 'card_render'):
+            return render(phase, ripple_key=self.ripple_key, masthead_key=self.masthead_key, galaxy_key=self.galaxy_key)
 
     def accept(self, event: Event) -> Phase:
         key = event.identity.key
@@ -25,14 +37,24 @@ class Engine:
         if phase is None:
             if event.kind != "begin":
                 raise Conflict("begin with explicit identity before emitting content")
+            phase = Phase(event.identity)
             if event.identity.phase:
                 previous = self.phases.get(replace(event.identity, phase=event.identity.phase - 1).key)
                 if previous is None or previous.terminal != "final":
                     raise Conflict("continuation requires a frozen previous final")
-            phase = Phase(event.identity)
+                phase.header_layout = previous.header_layout
             self.phases[key] = phase
-        if phase.apply(event) and (phase.terminal or event.kind == "begin"):
-            self.store.save(phase)
+        previous_body = phase.body
+        if phase.apply(event):
+            if event.kind == "snapshot":
+                public_body = public_snapshot(phase.body)
+                # A new segment can start with private reasoning. Keep the
+                # last visible answer until the segment has public text.
+                if public_body != phase.body and not public_body.strip():
+                    public_body = previous_body
+                phase.body = public_body
+            if phase.terminal or event.kind == "begin":
+                self.store.save(phase)
         return phase
 
     def confirmed(self, identity: Identity, exact_text: str) -> bool:
@@ -57,13 +79,40 @@ class Engine:
         return False
 
     async def sync(self, key: str) -> Phase:
+        # Recovery and coalescing workers can outlive their originating task.
+        # Resolve by delivery identity rather than inheriting a previous run.
+        trace = self.trace_for(key) if self.trace_for else None
+        with trace_scope(trace):
+            return await self._sync_scoped(key)
+
+    async def _sync_scoped(self, key: str) -> Phase:
         lock = self._locks.setdefault(key, asyncio.Lock())
+        waiting = time.perf_counter()
         async with lock:
+            observe(self.observe, 'writer_lock', time.perf_counter() - waiting)
             p = self.phases[key]
             if p.archived or p.delivery in {"withdrawn", "attention"} or self.clock() < p.retry_after:
                 return p
+            # A recovery/coalescing worker may have queued before the final
+            # writer committed. Recheck under the same lock: settled immutable
+            # content needs neither another GET nor another final-style write.
+            # Unknown body or closure still takes the full reconciliation path.
+            if p.terminal and p.delivery == 'confirmed' and p.seal == 'closed':
+                if p.mode == 'text':
+                    return p
+                try:
+                    if p.last_render_hash == fingerprint(self._render(p)):
+                        return p
+                except CardBudgetExceeded:
+                    return p
+                # A rejected final-style write can have a confirmed body and
+                # closed stream. Preserve its bounded retry budget as before.
             if p.identity.phase:
-                prev = self.phases[replace(p.identity, phase=p.identity.phase - 1).key]
+                prev = self.phases.get(replace(p.identity, phase=p.identity.phase - 1).key)
+                if prev is None or prev.delivery in {"attention", "withdrawn"}:
+                    p.delivery, p.diagnostic = "attention", "previous_delivery_unavailable"
+                    self.store.save(p)
+                    return p
                 if prev.delivery != "confirmed":
                     p.diagnostic = "waiting_for_previous_delivery"
                     return p
@@ -75,7 +124,12 @@ class Engine:
             except Unavailable:
                 p.delivery = "withdrawn"
                 p.diagnostic = "message_unavailable_no_replacement"
+            except Conflict:
+                if p.delivery != "attention":
+                    p.delivery, p.diagnostic = "attention", "identity_conflict"
+                raise
             except UnknownOutcome:
+                self._live_previews.discard(key)
                 if p.delivery != "confirmed":
                     p.delivery = "unknown"
                 p.diagnostic = "transport_result_unknown"
@@ -87,6 +141,12 @@ class Engine:
                 raise
             finally:
                 self.store.save(p)
+                trace = current_trace()
+                if trace:
+                    if p.delivery == 'confirmed':
+                        trace.mark('confirmed')
+                    if p.seal == 'closed':
+                        trace.mark('sealed')
             return p
 
     async def _sync(self, p: Phase):
@@ -98,14 +158,24 @@ class Engine:
         ref = Ref(p.card_id, p.message_id)
         # Reconcile a known card BEFORE considering retry/fallback. Content
         # verification and streaming closure are deliberately independent.
-        if p.terminal and p.card_id:
+        # An acknowledged live preview has a known destination. Send its first
+        # final frame promptly; verify the result before acknowledging delivery.
+        # Restarts and uncertain writes must reconcile before sending again.
+        terminal_frame = bool(p.terminal)
+        write_first = terminal_frame and p.identity.key in self._live_previews and (
+            p.card_id and p.seal == "open" and p.delivery == "pending" and not p.update_attempts)
+        if terminal_frame:
+            self._live_previews.discard(p.identity.key)
+        if terminal_frame and p.card_id and not write_first:
             observed = await self.transport.read(route, ref)
             if self._verify(p, observed, p.body):
                 p.delivery = "confirmed"
+                if current_trace():
+                    current_trace().mark('confirmed')
                 if observed.closed:
                     p.seal = "closed"
                 try:
-                    expected_card = render(p, ripple_key=self.ripple_key)
+                    expected_card = self._render(p)
                     expected_hash = fingerprint(expected_card)
                 except CardBudgetExceeded:
                     await self._close(p)
@@ -118,11 +188,13 @@ class Engine:
                 # body; a known stale card must receive the exact final again.
                 p.last_render_hash = ""
         try:
-            card = render(p, ripple_key=self.ripple_key)
+            card = self._render(p)
         except CardBudgetExceeded:
             if not p.terminal:
                 p.diagnostic = "large_preview_deferred_until_final"
                 return
+            if write_first:
+                return await self._sync(p)  # check the existing card before falling back
             # No pending ambiguous write may be bypassed. A known-card read
             # above already proved the complete final is absent.
             if p.create_attempted and not p.card_id:
@@ -136,6 +208,7 @@ class Engine:
         render_hash = fingerprint(card)
         structure_hash = structure_fingerprint(card)
         text_snapshot = p.body
+        prompt_hash = digest(p.clarify_prompt) if p.clarify_prompt else ""
         if not p.card_id:
             if p.create_attempted:
                 recover = getattr(self.transport, "recover_create", None)
@@ -162,6 +235,12 @@ class Engine:
                     await self._text(p)
                 return
             p.card_id, p.message_id = ref.card_id, ref.message_id
+            if not terminal_frame:
+                self._live_previews.add(p.identity.key)
+            trace = current_trace()
+            if trace:
+                trace.mark('first_card_ack')
+            p.clarify_ack = prompt_hash
             p.last_render_hash = render_hash
             p.last_structure_hash = structure_hash
             self.store.save(p)
@@ -189,7 +268,7 @@ class Engine:
             try:
                 if (not p.terminal and p.typing and p.last_structure_hash == structure_hash
                         and hasattr(self.transport, "update_body")):
-                    await self.transport.update_body(route, ref, text_snapshot, p.sequence)
+                    await self.transport.update_body(route, ref, body_text(card), p.sequence)
                 else:
                     await self.transport.update(route, ref, card, p.sequence)
             except RateLimited:
@@ -197,6 +276,13 @@ class Engine:
                     p.update_attempts -= 1
                 raise
             except Rejected:
+                if write_first:
+                    # A rejected style change does not prove missing text.
+                    observed = await self.transport.read(route, ref)
+                    if self._verify(p, observed, p.body):
+                        p.delivery = "confirmed"
+                        if observed.closed:
+                            p.seal = "closed"
                 # Explicit rejection after a mismatching read-back permits a
                 # single durable fallback owner. No generic exception fallback.
                 if p.delivery == "confirmed":
@@ -207,12 +293,21 @@ class Engine:
                     self.store.save(p)
                     await self._text(p)
                 return
+            p.clarify_ack = prompt_hash
             p.last_render_hash = render_hash
             p.last_structure_hash = structure_hash
-        if p.terminal:
+        # A preview write can finish after the host supplied a final. Its ACK
+        # belongs to the preview, even if the two bodies happen to match.
+        if terminal_frame:
+            if current_trace():
+                current_trace().mark('final_card_ack')
             observation = await self.transport.read(route, ref)
             if self._verify(p, observation, p.body):
                 p.delivery = "confirmed"
+                if current_trace():
+                    current_trace().mark('confirmed')
+                if observation.closed:
+                    p.seal = "closed"
                 self.store.save(p)
                 await self._close(p)
             else:
@@ -225,12 +320,16 @@ class Engine:
     async def _close(self, p: Phase):
         if p.seal == "closed" or not p.card_id:
             return
+        prior_seal = p.seal
         p.sequence += 1
         p.seal = "unknown"
         self.store.save(p)
         try:
             await self.transport.close(p.identity.route, Ref(p.card_id, p.message_id), p.sequence)
             p.seal = "closed"
+        except RateLimited:
+            p.seal = prior_seal
+            raise
         except (UnknownOutcome, Rejected):
             # Closure trouble must not revoke already verified final content
             # or trigger a second copy of that content.
@@ -240,10 +339,11 @@ class Engine:
         # Retire a partial preview before the complete lossless text is sent.
         # Never leave an earlier card falsely claiming to be the full answer.
         if p.card_id and not p.preview_retired:
-            preview = replace(p, body="完整答复已改为下方文本呈现。", terminal="final")
+            notice = "完整答复改用分段文本发送。" if p.terminal == "final" else "已生成的部分改用文本发送。"
+            preview = replace(p, body=notice)
             p.sequence += 1
             self.store.save(p)
-            await self.transport.update(p.identity.route, Ref(p.card_id, p.message_id), render(preview, ripple_key=self.ripple_key), p.sequence)
+            await self.transport.update(p.identity.route, Ref(p.card_id, p.message_id), self._render(preview), p.sequence)
             p.preview_retired = True
             self.store.save(p)
         if not p.parts:

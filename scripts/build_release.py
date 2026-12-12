@@ -27,9 +27,15 @@ def build(output_dir=None):
     files['scripts/doctor.py'] = ROOT / 'scripts/doctor.py'
     for source in sorted((ROOT / 'src/moonawn_feishu').glob('*.py')):
         files['moonawn_feishu/' + source.name] = source
+    art = ROOT / 'src/moonawn_feishu/art'
+    for slug in ('galaxy', 'horizon', 'lunar', 'orrery', 'aurora', 'atlas', 'eclipse'):
+        for ext in ('png', 'gif'):
+            name = f'{slug}.{ext}'
+            files['moonawn_feishu/art/' + name] = art / name
     for name in ('installation.md', 'architecture.md', 'acceptance.md', 'session-experience.md',
                  'feishu-api-contract.md', 'THIRD_PARTY_NOTICES.md', 'source-lock.json',
-                 'host-contract.json', 'feature-host-contract.json'):
+                 'host-contract.json', 'feature-host-contract.json', 'interaction-design.md',
+                 'quality-review.md', 'regression-suite.md'):
         files['docs/' + name] = ROOT / 'docs' / name
     for name in ('cover.png', 'streaming.png', 'agentloop.png', 'sessions.png',
                  'feishu-web.png', 'feishu-web-demo.gif', 'README.md'):

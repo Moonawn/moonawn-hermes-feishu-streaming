@@ -1,0 +1,1572 @@
+{
+  "schema": 1,
+  "reviewed_on": "2026-12-09",
+  "cases": [
+    {
+      "id": "H01",
+      "title": "完整短终稿不能被长预览吞掉",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "hermes-lark-streaming local commit 63e2fb5; https://github.com/Moonawn/hermes-lark-streaming/commit/63e2fb5",
+      "trigger": "长预览后返回更短终稿，宿主又追加 notices",
+      "expected": [
+        "可见终稿与宿主最终正文逐字一致",
+        "finish/mark 不提前宣称交付"
+      ],
+      "tests": [
+        "test_hermes_plugin.PluginTests.test_host_completion_uses_transformed_final_not_preview",
+        "test_hermes_plugin.PluginTests.test_finalize_edit_is_preview_hint_not_authoritative_final"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H02",
+      "title": "终稿、补充与迟到事件隔离",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "hermes-lark-streaming local commit 63e2fb5; https://github.com/Moonawn/hermes-lark-streaming/commit/63e2fb5",
+      "trigger": "完成后追加三个 continuation、重复 final 与迟到 token",
+      "expected": [
+        "主稿保持不变",
+        "补充有独立身份且等主稿确认"
+      ],
+      "tests": [
+        "test_core.CoreTests.test_frozen_main_survives_three_continuations",
+        "test_core.CoreTests.test_final_never_replaced_by_late_callback",
+        "test_core.CoreTests.test_continuation_waits_for_previous_receipt"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "真实 background review 多次补充仍缺当前版本实网证据",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H03",
+      "title": "创建 ACK 未知不重复建卡",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "hermes-lark-streaming local commit a017f02; https://github.com/Moonawn/hermes-lark-streaming/commit/a017f02",
+      "trigger": "服务端成功后客户端丢响应，再恢复及重放",
+      "expected": [
+        "实体 ACK 未知保持待核对",
+        "消息重放使用同 UUID",
+        "超出窗口不盲发"
+      ],
+      "tests": [
+        "test_transport.TransportTests.test_entity_ack_unknown_never_guesses_card_id",
+        "test_transport.TransportTests.test_lost_message_ack_replays_same_uuid_after_restart",
+        "test_transport.TransportTests.test_expired_message_uuid_does_not_blindly_retry"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H04",
+      "title": "入站 ID 与话题 anchor 分离",
+      "dimension": "sessions",
+      "basis": "historical_incident",
+      "source": "hermes-lark-streaming local commit af039ac; https://github.com/Moonawn/hermes-lark-streaming/commit/af039ac",
+      "trigger": "同话题两轮使用同 anchor、相同最终内容",
+      "expected": [
+        "同话题同答案的两次请求各有终稿",
+        "同一入站变更锚点必须拒绝"
+      ],
+      "tests": [
+        "test_runtime.RuntimeTests.test_raw_inbound_distinguishes_same_topic_same_final",
+        "test_runtime.RuntimeTests.test_changed_anchor_for_same_inbound_is_detected"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H05",
+      "title": "queued 宿主参数漂移不能静默丢终稿",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "docs/architecture.md; historical delivery deepcheck 2026-10-22",
+      "trigger": "宿主 queued 方法参数增加或 raw inbound 缺失",
+      "expected": [
+        "新参数正确透传",
+        "缺身份/契约漂移明确失败"
+      ],
+      "tests": [
+        "test_hermes_plugin.PluginTests.test_actual_queued_method_preserves_identity_and_delivers_media_once",
+        "test_hermes_plugin.PluginTests.test_missing_queued_inbound_never_inherits_parent_scope",
+        "test_hermes_plugin.PluginTests.test_constructor_contract_drift_fails_before_install"
+      ],
+      "required_layers": [
+        "offline",
+        "hermes_host",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H06",
+      "title": "递归排队不能继承上一任务身份",
+      "dimension": "sessions",
+      "basis": "historical_incident",
+      "source": "docs/architecture.md; historical delivery deepcheck 2026-10-22",
+      "trigger": "队列在同一执行栈递归进入下一个任务",
+      "expected": [
+        "每个入站绑定自身 turn",
+        "最终发送归属实际任务"
+      ],
+      "tests": [
+        "test_hermes_plugin.PluginTests.test_recursive_turn_uses_own_inbound_before_streaming"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H07",
+      "title": "卡片存在不等于正文交付",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "hermes-lark-streaming local commit 63e2fb5; https://github.com/Moonawn/hermes-lark-streaming/commit/63e2fb5",
+      "trigger": "只回读卡片引用、错误群/发送者或空 items",
+      "expected": [
+        "按身份和全文回读确认",
+        "reference/summary/空响应不能当成功"
+      ],
+      "tests": [
+        "test_transport.TransportTests.test_card_reference_is_not_full_body_evidence",
+        "test_transport.TransportTests.test_cross_chat_readback_cannot_confirm",
+        "test_transport.TransportTests.test_cross_sender_readback_cannot_confirm",
+        "test_transport.TransportTests.test_empty_get_items_is_unknown_not_empty_answer"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H08",
+      "title": "长文不能截尾或重发已确认分片",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "hermes-lark-streaming local commit 017f64c; https://github.com/Moonawn/hermes-lark-streaming/commit/017f64c",
+      "trigger": "中文/emoji/表格/代码超过卡片预算并遇到 read/ACK 故障",
+      "expected": [
+        "分片拼接逐字等于原文",
+        "未知回执不盲重发",
+        "保留最终尾标"
+      ],
+      "tests": [
+        "test_core.CoreTests.test_oversize_final_not_truncated",
+        "test_core.CoreTests.test_text_read_failure_does_not_resend_acked_part",
+        "test_core.CoreTests.test_text_ack_loss_requires_receipt_no_blind_retry",
+        "test_transport.TransportTests.test_lossless_long_text_recovers_ack_and_keeps_all_tail",
+        "test_core.CoreTests.test_long_preview_keeps_tail_and_clarification_in_same_card",
+        "test_core.CoreTests.test_oversize_cancel_preserves_status_and_exact_parts_after_restart"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H09",
+      "title": "失败答复不能双发",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "docs/architecture.md; historical delivery deepcheck 2026-10-22",
+      "trigger": "失败卡后宿主又走 fallback/媒体路径",
+      "expected": [
+        "失败只交付一次",
+        "失败附件不发送",
+        "宿主补充错误说明完整保留"
+      ],
+      "tests": [
+        "test_hermes_plugin.PluginTests.test_failed_turn_card_and_normal_error_fallback_do_not_duplicate",
+        "test_hermes_plugin.PluginTests.test_failed_turn_notice_added_after_mark_is_in_the_single_error_card",
+        "test_hermes_plugin.PluginTests.test_actual_failed_queued_turn_suppresses_attachments"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H10",
+      "title": "工作线程突发回调不能丢最终正文",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "docs/architecture.md",
+      "trigger": "工作线程大量 delta、预览溢出、最终事件到达",
+      "expected": [
+        "累计正文不丢 token",
+        "溢出只停预览",
+        "最终正文仍可提交",
+        "无 SQLite 跨线程异常"
+      ],
+      "tests": [
+        "test_runtime.RuntimeTests.test_mailbox_delta_burst_is_lossless_and_terminal_reserved",
+        "test_runtime.RuntimeTests.test_preview_capacity_does_not_drop_authoritative_final",
+        "test_runtime.RuntimeTests.test_construction_on_hermes_worker_thread_keeps_sqlite_safe"
+      ],
+      "required_layers": [
+        "offline",
+        "hermes_host"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H11",
+      "title": "限流后没有新 token 也应主动恢复",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "docs/acceptance.md; controlled transport fault 2026-10-28",
+      "trigger": "终稿遇 429 后生成结束",
+      "expected": [
+        "按 Retry-After 等待",
+        "无需新 token 驱动恢复"
+      ],
+      "tests": [
+        "test_runtime.RuntimeTests.test_background_recovery_retries_rate_limit_without_new_event",
+        "test_core.CoreTests.test_rate_limit_respects_retry_window"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H12",
+      "title": "重启与历史清理不能复活旧答复",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "docs/architecture.md",
+      "trigger": "关闭临时库后重新打开，清理旧已确认正文",
+      "expected": [
+        "保留未确认内容及去重身份",
+        "未完成恢复为停止，不伪造完成",
+        "使用 backup API"
+      ],
+      "tests": [
+        "test_runtime.RuntimeTests.test_compaction_keeps_dedup_and_unresolved_body",
+        "test_runtime.RuntimeTests.test_restart_seals_partial_without_claiming_completed_final",
+        "test_runtime.RuntimeTests.test_backup_uses_independent_snapshot_with_correct_receipts"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_restart"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "离线关闭临时 Store 不等于网关硬崩溃/掉电",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H13",
+      "title": "工具摘要保留运算符并隐藏敏感信息",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "docs/session-experience.md; QA9 native preview correction 2026-10-26",
+      "trigger": "运算符、heredoc、路径与凭据混合出现在参数中",
+      "expected": [
+        "37*37 不能变为 3737",
+        "工具原参数不被修改",
+        "无路径凭据或富文本注入"
+      ],
+      "tests": [
+        "test_features.ToolPreviewTests.test_preview_preserves_operators_without_creating_card_markup",
+        "test_features.ToolPreviewTests.test_dedicated_runtime_paths_do_not_escape_in_details",
+        "test_features.ToolPreviewTests.test_heredoc_payload_is_not_given_to_display_or_mutated"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P1"
+    },
+    {
+      "id": "H14",
+      "title": "引用不能借用其他机器人历史",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "docs/architecture.md",
+      "trigger": "跨 bot、跨群、撤回或超长引用",
+      "expected": [
+        "只按请求者身份读取",
+        "不可读拒绝",
+        "截断明确标记"
+      ],
+      "tests": [
+        "test_core.CoreTests.test_quote_cross_bot_only_uses_requester_identity",
+        "test_core.CoreTests.test_unreadable_or_wrong_scope_quote_does_not_borrow_history",
+        "test_core.CoreTests.test_quote_truncation_is_explicit"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "QuoteResolver 离线覆盖不等于原生引用真实链路已验收",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H15",
+      "title": "话题附件应交付在原话题",
+      "dimension": "sessions",
+      "basis": "historical_incident",
+      "source": "docs/session-experience.md; QA10 attachment correction 2026-10-26",
+      "trigger": "原生媒体缺少 reply anchor 或收到错误话题",
+      "expected": [
+        "绑定当前话题 anchor",
+        "不投到群根或其他话题",
+        "验收应实际下载并核对内容"
+      ],
+      "tests": [
+        "test_hermes_plugin.PluginTests.test_native_media_reuses_only_the_matching_turn_anchor",
+        "test_transport.TransportTests.test_thread_without_anchor_cannot_fall_back_to_chat_root"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H16",
+      "title": "宿主取消等待不能取消在途 ACK",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "docs/architecture.md; QA live slow ACK 2026-10-23",
+      "trigger": "consumer 的等待超时，SDK 请求仍在途",
+      "expected": [
+        "writer 独立存活",
+        "最终只有一张卡",
+        "ACK 可继续收敛"
+      ],
+      "tests": [
+        "test_hermes_plugin.PluginTests.test_observer_finish_and_cancelled_wait_do_not_cancel_slow_ack"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H17",
+      "title": "mark 后追加的终稿内容不能遗漏",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "docs/architecture.md; QA final transformation 2026-10-23",
+      "trigger": "mark 后宿主追加最终说明",
+      "expected": [
+        "以 adapter.send 的最终文本核对",
+        "notice/footer 不遗漏"
+      ],
+      "tests": [
+        "test_hermes_plugin.PluginTests.test_host_completion_uses_transformed_final_not_preview",
+        "test_hermes_plugin.PluginTests.test_failed_turn_notice_added_after_mark_is_in_the_single_error_card"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H18",
+      "title": "两套恢复 ledger 不能重复投递",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "docs/architecture.md; QA duplicate recovery 2026-10-23",
+      "trigger": "插件 outbox 未确认时原生 sender 重试",
+      "expected": [
+        "精确同轮只有一个恢复所有者",
+        "未确认保持 HOLD，不伪造 already_sent"
+      ],
+      "tests": [
+        "test_hermes_plugin.PluginTests.test_owned_unknown_uses_actual_host_retry_gate_and_only_one_ledger",
+        "test_hermes_plugin.PluginTests.test_unknown_receipt_holds_native_fallback_without_success_flag"
+      ],
+      "required_layers": [
+        "offline",
+        "hermes_host",
+        "isolated_restart"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H19",
+      "title": "重放被拒不能推翻第一次未知提交",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "docs/feishu-api-contract.md",
+      "trigger": "丢 ACK 后重放遇到卡片已绑定拒绝",
+      "expected": [
+        "进入 receipt_required",
+        "不另发完整答复"
+      ],
+      "tests": [
+        "test_transport.TransportTests.test_rejected_replay_does_not_disprove_the_first_ambiguous_send"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H20",
+      "title": "历史会话 alt ID 校验不丢失也不越权",
+      "dimension": "sessions",
+      "basis": "historical_incident",
+      "source": "docs/session-experience.md",
+      "trigger": "新建会话后恢复非当前历史，用户存在双 ID",
+      "expected": [
+        "完整来源和双身份一致才允许",
+        "缺少来源必须拒绝"
+      ],
+      "tests": [
+        "test_features.ControlTests.test_inactive_alt_owner_requires_full_consistent_persisted_origin"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H21",
+      "title": "Markdown 格式变化不能误降级或掩盖事实损坏",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "docs/feishu-api-contract.md; tests/fixtures/feishu_markdown_*.json",
+      "trigger": "服务端规范化空行，对照样本另注入真实内容损坏",
+      "expected": [
+        "已记录服务端投影可确认",
+        "表格数值/链接/缩进变动不能误确认"
+      ],
+      "tests": [
+        "test_transport.TransportTests.test_real_list_intro_blank_line_projection_keeps_detail_card",
+        "test_transport.TransportTests.test_real_code_blank_lines_and_indentation_are_verified",
+        "test_transport.TransportTests.test_changed_table_value_still_falls_back_and_retains_tools",
+        "test_transport.TransportTests.test_workshop_list_fact_damage_is_not_format_normalization",
+        "test_transport.TransportTests.test_normal_brief_changed_link_cannot_confirm_card",
+        "test_transport.TransportTests.test_code_indentation_loss_is_not_a_format_projection"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P1"
+    },
+    {
+      "id": "H22",
+      "title": "忙时仍能发现多会话入口",
+      "dimension": "sessions",
+      "basis": "historical_incident",
+      "source": "docs/session-experience.md",
+      "trigger": "任务运行时打开 /sessions 或点击已生成面板",
+      "expected": [
+        "忙时可打开面板/另开话题",
+        "原地新建切换禁用",
+        "执行前再次校验"
+      ],
+      "tests": [
+        "test_features.ControlTests.test_busy_panel_keeps_running_task_and_disables_switches",
+        "test_features.ControlTests.test_busy_original_does_not_block_new_topic",
+        "test_features.ControlTests.test_becoming_busy_during_permission_lookup_refuses_switch"
+      ],
+      "required_layers": [
+        "offline",
+        "hermes_host",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H23",
+      "title": "其他 Agent 的 callback 不能覆盖父任务",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "hermes-lark-streaming local commit 1ca3ae0; https://github.com/Moonawn/hermes-lark-streaming/commit/1ca3ae0",
+      "trigger": "重复 wiring、委派 Agent 和工具展示异常",
+      "expected": [
+        "保留原生 hook 和返回值",
+        "不同 session 不能改变当前观察器"
+      ],
+      "tests": [
+        "test_features.FeatureRuntimeTests.test_callbacks_preserve_native_hooks_and_correct_tool_ids",
+        "test_features.FeatureRuntimeTests.test_native_display_failure_does_not_break_original_callbacks"
+      ],
+      "required_layers": [
+        "offline",
+        "hermes_host",
+        "isolated_delegate"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "真实 delegate 工具的完整 usage 归属尚无当前版本验收",
+      "acceptance_required": true,
+      "offline_coverage": "partial",
+      "priority": "P0"
+    },
+    {
+      "id": "H24",
+      "title": "排队任务的最终统计必须完整冻结",
+      "dimension": "sessions",
+      "basis": "historical_incident",
+      "source": "docs/session-experience.md; QA10 queued telemetry 2026-10-26",
+      "trigger": "同话题排队两项，工具完成迟于文本 finish",
+      "expected": [
+        "每个 raw inbound 独立 usage 增量",
+        "finish 后 final 前的 tool complete 计入",
+        "最终统计冻结"
+      ],
+      "tests": [
+        "test_hermes_plugin.PluginTests.test_queued_first_turn_drains_callbacks_and_freezes_final_usage",
+        "test_features.UsageTests.test_usage_is_per_run_and_missing_is_not_zero",
+        "test_features.UsageTests.test_reported_rate_uses_precise_turn_time_and_freezes"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H25",
+      "title": "上千轮工具不能挤掉早期错误或撑爆面板",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "hermes-lark-streaming local commit 017f64c; https://github.com/Moonawn/hermes-lark-streaming/commit/017f64c",
+      "trigger": "1000 轮、早期失败、成功/进行中混合",
+      "expected": [
+        "最近轮次和工具摘要有界",
+        "保留早期重要异常",
+        "正文不裁剪",
+        "失败不合并为成功"
+      ],
+      "tests": [
+        "test_activity.ActivityTests.test_thousand_rounds_have_bounded_payload_and_no_fabricated_history",
+        "test_estimates_details.DetailTests.test_old_failure_survives_thousand_successes_and_payload_stays_bounded",
+        "test_estimates_details.DetailTests.test_only_identical_successes_are_merged_with_explicit_count"
+      ],
+      "required_layers": [
+        "offline",
+        "feishu_web",
+        "mobile"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P1"
+    },
+    {
+      "id": "H26",
+      "title": "耗时预测不能被短任务和人工等待污染",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "docs/session-experience.md",
+      "trigger": "混入短任务、旧记录、人工等待、失败与异常数值",
+      "expected": [
+        "至少 5 个可比成功样本",
+        "人工等待失败取消不学习",
+        "不确定时不显示假倒计时"
+      ],
+      "tests": [
+        "test_estimates_details.LearningTests.test_comparable_progress_filters_short_tasks_and_prefers_tool_family",
+        "test_estimates_details.LearningTests.test_legacy_dedup_finite_bounds_and_wide_variance",
+        "test_estimates_details.LearningTests.test_only_success_without_human_wait_learns_and_terminal_keeps_sample_receipt"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P1"
+    },
+    {
+      "id": "H27",
+      "title": "停止不能卡在其他话题的慢命令后",
+      "dimension": "sessions",
+      "basis": "historical_incident",
+      "source": "docs/acceptance.md",
+      "trigger": "同群 B 慢命令持锁，A /stop 与更新在途",
+      "expected": [
+        "保留原生 ACL",
+        "停止 A 不等待 B 的命令锁",
+        "迟到输出不能复活 A"
+      ],
+      "tests": [
+        "test_stop_recovery.StopAdmissionTests.test_stop_is_not_queued_behind_another_topics_slow_command_reply",
+        "test_stop_recovery.StopAdmissionTests.test_stop_preserves_native_permission_rejection",
+        "test_stop_recovery.RecoveryIsolationTests.test_stopping_during_inflight_update_keeps_other_topic_independent"
+      ],
+      "required_layers": [
+        "offline",
+        "hermes_host",
+        "isolated_feishu",
+        "latency_distribution"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "已消除一处锁等待；历史超过 100 秒调度异常根因未定位",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "H28",
+      "title": "无 consumer 的前置失败不能永远 loading",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "hermes-lark-streaming local commit 3a69818; https://github.com/Moonawn/hermes-lark-streaming/commit/3a69818",
+      "trigger": "模型调用前压缩失败或容量已满",
+      "expected": [
+        "失败明确收尾",
+        "容量满有明确反馈",
+        "不产生虚假成功"
+      ],
+      "tests": [
+        "test_hermes_plugin.PluginTests.test_failed_turn_card_and_normal_error_fallback_do_not_duplicate",
+        "test_runtime.RuntimeTests.test_capacity_rejects_new_turn_explicitly"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "当前自动测试覆盖通用失败/容量；真实压缩 preflight 失败分支仍需定向验收",
+      "acceptance_required": true,
+      "offline_coverage": "partial",
+      "priority": "P0"
+    },
+    {
+      "id": "R01",
+      "title": "多话题交错＋短终稿＋重复入站",
+      "dimension": "sessions",
+      "basis": "combined_regression",
+      "source": "H01 + H02 + H04",
+      "trigger": "两话题交错累计快照，最终内容短于预览，再重放入站",
+      "expected": [
+        "三组固定种子交错不串上下文",
+        "短终稿完整",
+        "重复入站不双发",
+        "迟到统计不改终态"
+      ],
+      "tests": [
+        "test_incident_replays.IncidentReplayTests.test_interleaved_topics_short_final_and_duplicate_inbound"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "R02",
+      "title": "未知 final＋另话题停止＋恢复＋补充",
+      "dimension": "sessions",
+      "basis": "combined_regression",
+      "source": "H02 + H03 + H12 + H27",
+      "trigger": "A final ACK 丢失，B stop，关闭测试库重开，再继续 A",
+      "expected": [
+        "A 原卡恢复全文",
+        "B 保持停止",
+        "A 补充不改主稿",
+        "没有重复正文"
+      ],
+      "tests": [
+        "test_incident_replays.IncidentReplayTests.test_unknown_final_cancel_other_topic_reopen_and_continue"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_restart"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "R03",
+      "title": "长文回读失败＋另一任务＋恢复",
+      "dimension": "experience",
+      "basis": "combined_regression",
+      "source": "H08 + H12 + H15",
+      "trigger": "A 长文首片回读异常，B 完成，重开测试库恢复 A",
+      "expected": [
+        "文本分片精确拼接含尾标",
+        "已 ACK 首片不重发",
+        "B 不受影响"
+      ],
+      "tests": [
+        "test_incident_replays.IncidentReplayTests.test_long_text_read_failure_reopen_preserves_parts_and_other_topic",
+        "test_runtime.RuntimeTests.test_recovery_slow_topic_does_not_block_other_topic_and_continuation"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_restart"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "UX01",
+      "title": "同刷新窗口正文与进展按时间顺序处理",
+      "dimension": "experience",
+      "basis": "newly_reproduced",
+      "source": "tests/test_hermes_plugin.py; local reproduction 2026-11-07",
+      "trigger": "同一批 delta→commentary，另测反向 commentary→delta",
+      "expected": [
+        "后到进展可见",
+        "后到正文清理旧进展",
+        "答案不被进展替换"
+      ],
+      "tests": [
+        "test_hermes_plugin.PluginTests.test_same_batch_commentary_after_answer_keeps_latest_progress",
+        "test_hermes_plugin.PluginTests.test_same_batch_answer_after_commentary_clears_stale_progress",
+        "test_hermes_plugin.PluginTests.test_public_commentary_never_replaces_answer_or_final"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "2026-11-07 已复现失败，修复后重测",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P1"
+    },
+    {
+      "id": "UX02",
+      "title": "底部指标与动效保持真实",
+      "dimension": "experience",
+      "basis": "product_contract",
+      "source": "docs/session-experience.md",
+      "trigger": "生成/等待/完成/失败/取消、usage 缺失与零值",
+      "expected": [
+        "统计不混入正文",
+        "缺失不伪造零",
+        "终态/等待停动画",
+        "取消保留已有结果"
+      ],
+      "tests": [
+        "test_features.UsageTests.test_footer_stays_separate_and_present_through_reply_states",
+        "test_features.UsageTests.test_reported_zero_output_is_distinct_from_missing",
+        "test_features.UsageTests.test_finish_freezes_elapsed_and_usage",
+        "test_activity.ActivityTests.test_animation_follows_execution_and_motion_preference"
+      ],
+      "required_layers": [
+        "offline",
+        "feishu_web",
+        "mobile"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P1"
+    },
+    {
+      "id": "UX03",
+      "title": "Working、压缩和重试提示统一收尾",
+      "dimension": "experience",
+      "basis": "unmigrated_behavior",
+      "source": "hermes-lark-streaming local commit 1f6e4e8; https://github.com/Moonawn/hermes-lark-streaming/commit/1f6e4e8",
+      "trigger": "超过三分钟任务，穿插 retry/compression/approval，最后成功或取消",
+      "expected": [
+        "任务结束不留运行中提示",
+        "审批与澄清仍可达",
+        "不靠正文关键词吞消息"
+      ],
+      "tests": [],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "原生提示仍走宿主路径；缺明确事件类型，未迁移统一卡片收尾",
+      "acceptance_required": true,
+      "priority": "P1"
+    },
+    {
+      "id": "UX04",
+      "title": "首字、刷新、停止和封口延迟分布",
+      "dimension": "experience",
+      "basis": "validation_gap",
+      "source": "docs/acceptance.md",
+      "trigger": "单任务/双任务各 20 次真实短中长任务，记录完整时间线",
+      "expected": [
+        "区分入站/模型/工具/writer/网络/客户端阶段",
+        "采集 p50/p95/max 和事件循环延迟",
+        "定位历史长停顿"
+      ],
+      "tests": [],
+      "required_layers": [
+        "offline",
+        "latency_distribution"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "现有 health 只有 stop/final/loop 采样；缺全链路首字和稳定分布",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "UX05",
+      "title": "长文按语义拆分并保留阅读连续性",
+      "dimension": "experience",
+      "basis": "product_gap",
+      "source": "docs/interaction-design.md",
+      "trigger": "中文长报告包含跨阈值表格、围栏代码、尾注",
+      "expected": [
+        "段落、表格和代码保持可读",
+        "每片归同一任务且确认",
+        "不丢正文"
+      ],
+      "tests": [
+        "test_core.RenderingTests.test_chunks_preserve_paragraphs_fences_tables_crlf_and_unbroken_text",
+        "test_core.CoreTests.test_oversize_final_not_truncated",
+        "test_markdown_stream.MarkdownDeliveryTests.test_live_markdown_keeps_one_card_and_final_bytes",
+        "test_detail_polish.DetailPolishTests.test_borderline_report_keeps_exact_body_and_usage_in_original_card"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "已覆盖单片可容纳的围栏、管道表格和段落；超大块按行或硬上限拆分，跨片格式与实网阅读仍待验收",
+      "acceptance_required": true,
+      "priority": "P2",
+      "offline_coverage": "partial"
+    },
+    {
+      "id": "UX06",
+      "title": "内嵌图片与正文关联且失败可降级",
+      "dimension": "experience",
+      "basis": "product_gap",
+      "source": "docs/interaction-design.md",
+      "trigger": "正常图片、失效地址、大图、超时、图片与长文混排",
+      "expected": [
+        "图片在对应段落出现",
+        "失败保留图注和链接",
+        "慢图不阻塞正文"
+      ],
+      "tests": [],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "原生附件已有路径；远程内嵌图片转换尚未实现",
+      "acceptance_required": true,
+      "priority": "P2"
+    },
+    {
+      "id": "UX07",
+      "title": "原生审批与委派用量的完整闭环",
+      "dimension": "experience",
+      "basis": "validation_gap",
+      "source": "docs/acceptance.md",
+      "trigger": "一个需审批工具，另一路 delegate，分别接受拒绝取消",
+      "expected": [
+        "审批可达可接受可拒绝",
+        "委派结果不串父任务",
+        "有来源才汇总子任务 usage"
+      ],
+      "tests": [],
+      "required_layers": [
+        "offline",
+        "isolated_approval",
+        "isolated_delegate"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "保留原生方法及 smoke 不能替代真实审批/委派全链路",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "S01",
+      "title": "运行时可变风格使用同一内容模型",
+      "dimension": "style",
+      "basis": "product_gap",
+      "source": "docs/interaction-design.md",
+      "trigger": "同一任务数据分别渲染简洁、过程、阅读预设",
+      "expected": [
+        "不同预设不改变正文、指标口径与动作归属",
+        "保持同一套状态和投递层"
+      ],
+      "tests": [
+        "test_header_styles.HeaderTests.test_each_pair_and_state_uses_its_own_native_header",
+        "test_footer_preferences.FooterRenderTests.test_default_and_compact_headers_keep_exact_counts_and_same_body"
+      ],
+      "required_layers": [
+        "offline",
+        "feishu_web",
+        "mobile"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "原生卡头和两档状态栏已用同一渲染器验证。单独的阅读/过程预设仍是设计方向。",
+      "acceptance_required": true,
+      "priority": "P1",
+      "offline_coverage": "partial"
+    },
+    {
+      "id": "S02",
+      "title": "展示配置保存、作用域和回退",
+      "dimension": "style",
+      "basis": "product_gap",
+      "source": "docs/interaction-design.md",
+      "trigger": "保存/重启/损坏配置/两用户及两聊天交错修改",
+      "expected": [
+        "用户偏好与默认值优先级明确",
+        "配置校验/原子保存/恢复默认",
+        "当前任务冻结样式，下一任务应用"
+      ],
+      "tests": [
+        "test_footer_preferences.FooterControlsTests.test_native_settings_follow_topic_owner_and_snapshot_across_restart",
+        "test_header_styles.HeaderTests.test_preferences_scoped_cache_failure_and_immutable_continuation"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "已覆盖作用域、切回默认、重启和答复快照。损坏存储的恢复仍待定向验证。",
+      "acceptance_required": true,
+      "priority": "P1",
+      "offline_coverage": "partial"
+    },
+    {
+      "id": "S03",
+      "title": "样式在飞书客户端内的真实表现",
+      "dimension": "style",
+      "basis": "validation_gap",
+      "source": "docs/acceptance.md",
+      "trigger": "Chrome Web/手机、浅深模式、长标题、320/390 窄容器",
+      "expected": [
+        "窄栏可读且无裁切",
+        "长模型名/中文标题不挤掉指标",
+        "减少动效仍完整可用"
+      ],
+      "tests": [
+        "test_header_styles.HeaderTests.test_each_pair_and_state_uses_its_own_native_header",
+        "test_detail_polish.DetailPolishTests.test_thread_footer_is_shorter_without_rounding_counts_or_changing_answer"
+      ],
+      "required_layers": [
+        "offline",
+        "feishu_web",
+        "mobile"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "已覆盖原生卡片结构与窄话题摘要。四种宽度的本地浏览器回放见独立报告。真实飞书 Web 与手机仍需验收。",
+      "acceptance_required": true,
+      "priority": "P1",
+      "offline_coverage": "partial"
+    },
+    {
+      "id": "M01",
+      "title": "会话按钮过期、越权及重复点击",
+      "dimension": "sessions",
+      "basis": "product_contract",
+      "source": "docs/session-experience.md",
+      "trigger": "转发卡片、过期、变更用户/群/权限、双击与超时",
+      "expected": [
+        "只允许原请求人",
+        "重复点击只执行一次",
+        "旧按钮不改变新会话",
+        "未知 ACK 不新建替代话题"
+      ],
+      "tests": [
+        "test_features.ControlTests.test_other_actor_chat_message_app_and_profile_are_refused",
+        "test_features.ControlTests.test_expired_and_permission_revoked_refused",
+        "test_features.ControlTests.test_concurrent_duplicate_topic_creates_once",
+        "test_features.ControlTests.test_stale_selection_never_switches_new_current_session",
+        "test_features.ControlTests.test_unknown_topic_ack_is_not_replayed",
+        "test_features.ControlTests.test_switch_retains_native_origin_and_one_shot"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "M02",
+      "title": "双话题原生上下文、媒体和停止隔离",
+      "dimension": "sessions",
+      "basis": "product_contract",
+      "source": "docs/session-experience.md",
+      "trigger": "不同随机口令、同时工具调用、附件下载、A 停止 B 继续",
+      "expected": [
+        "A/B 口令互不泄漏",
+        "停止/失败 A 不影响 B",
+        "第三项容量按宿主规则反馈"
+      ],
+      "tests": [
+        "test_features.FeatureRuntimeTests.test_two_threads_stream_independently_and_instant_skips_typewriter_api",
+        "test_features.FeatureRuntimeTests.test_topic_ids_come_from_server_and_request_ids_deduplicate",
+        "test_stop_recovery.RecoveryIsolationTests.test_stopping_during_inflight_update_keeps_other_topic_independent"
+      ],
+      "required_layers": [
+        "offline",
+        "hermes_host",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "M03",
+      "title": "多任务状态总览与快速返回",
+      "dimension": "sessions",
+      "basis": "design_proposal",
+      "source": "docs/interaction-design.md",
+      "trigger": "两个话题运行，一个等待确认，用户离开后返回",
+      "expected": [
+        "能看到当前/运行中/等待/已完成",
+        "明确进入哪个话题",
+        "从原生状态构建，不另造会话库"
+      ],
+      "tests": [],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "现有最近会话列表缺统一任务状态索引；此项是建议而非历史 bug",
+      "acceptance_required": false,
+      "priority": "P1"
+    },
+    {
+      "id": "M04",
+      "title": "其他聊天类型与移动端多会话",
+      "dimension": "sessions",
+      "basis": "validation_gap",
+      "source": "docs/acceptance.md",
+      "trigger": "单聊、普通群、话题群、Web 和移动端分别回归",
+      "expected": [
+        "每种聊天类型验证入口及上下文归属",
+        "不支持话题时明确反馈且原会话不变"
+      ],
+      "tests": [],
+      "required_layers": [
+        "offline",
+        "isolated_feishu",
+        "mobile"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "已有专用群双任务样本，未覆盖所有聊天类型/手机",
+      "acceptance_required": true,
+      "priority": "P1"
+    },
+    {
+      "id": "M05",
+      "title": "超过双并发与多 profile 扩展",
+      "dimension": "sessions",
+      "basis": "unsupported_extension",
+      "source": "docs/architecture.md",
+      "trigger": "3/5/10 任务、多 profile、进程间重启组合",
+      "expected": [
+        "先明确容量预算和调度策略",
+        "多 profile 身份不串",
+        "共享库不发生多 writer"
+      ],
+      "tests": [],
+      "required_layers": [
+        "offline",
+        "isolated_load"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "现阶段每进程单 profile，实网仅验收双并发；扩展需独立设计",
+      "acceptance_required": false,
+      "priority": "P2"
+    },
+    {
+      "id": "F01",
+      "title": "全网关崩溃与服务端故障交叉恢复",
+      "dimension": "experience",
+      "basis": "validation_gap",
+      "source": "docs/acceptance.md",
+      "trigger": "专用环境断链/服务端限流/网关异常退出，在创建更新封口三个阶段交叉测试",
+      "expected": [
+        "确认/未确认/撤回分别收敛",
+        "不双发、不串话题、不伪造完成"
+      ],
+      "tests": [],
+      "required_layers": [
+        "offline",
+        "isolated_restart",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "现有真实证据为受控 Transport 异常及投递子进程退出，不是全网关故障组合",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "F02",
+      "title": "长期负载下恢复开销及容量",
+      "dimension": "experience",
+      "basis": "validation_gap",
+      "source": "docs/acceptance.md",
+      "trigger": "专用隔离环境持续两小时双任务，穿插限流、长文与停止",
+      "expected": [
+        "记录内存、库增长、I/O、API 次数、事件循环 lag",
+        "异常恢复不饿死其他话题",
+        "不误清理未确认正文"
+      ],
+      "tests": [],
+      "required_layers": [
+        "offline",
+        "isolated_load",
+        "latency_distribution"
+      ],
+      "historical_evidence": "历史记录仅作参考，需对当前源码重新验收",
+      "gap": "缺长期压力与同负载对照，不能以少依赖等同轻量性能",
+      "acceptance_required": true,
+      "priority": "P1"
+    },
+    {
+      "id": "N01",
+      "title": "粗体引导语后列表的飞书回读不能误触文本降级",
+      "dimension": "experience",
+      "basis": "historical_incident",
+      "source": "docs/acceptance.md; 2026-11-07 dedicated Feishu long-answer acceptance",
+      "trigger": "真实长文含独立粗体引导语、空行和有序列表，飞书回读去掉该空行",
+      "expected": [
+        "同一张卡片回读确认并封口",
+        "列表事实变化或普通段落空行变化仍须保底，不能放宽全文核对"
+      ],
+      "tests": [
+        "test_transport.TransportTests.test_real_bold_list_intro_keeps_long_answer_in_one_card",
+        "test_transport.TransportTests.test_bold_list_item_damage_still_uses_lossless_fallback",
+        "test_transport.TransportTests.test_bold_list_fixture_does_not_allow_arbitrary_paragraph_joining"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "实际复现只差一个列表前空行，固化为 feishu_markdown_bold_list.json；实网通过情况单列",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P1"
+    },
+    {
+      "id": "N02",
+      "title": "窄话题底栏和工具详情保留精确事实",
+      "dimension": "experience",
+      "basis": "product_contract",
+      "source": "docs/interaction-design.md",
+      "trigger": "话题侧栏较窄、统计未回报、单调用无额外信息或同组调用只有部分耗时",
+      "expected": [
+        "缩短标签但不缩写模型或四舍五入 Token",
+        "无数据不显示零，不制造空展开，不把部分耗时称为总计"
+      ],
+      "tests": [
+        "test_detail_polish.DetailPolishTests.test_thread_footer_is_shorter_without_rounding_counts_or_changing_answer",
+        "test_detail_polish.DetailPolishTests.test_missing_usage_in_narrow_footer_is_not_zero",
+        "test_detail_polish.DetailPolishTests.test_single_call_without_new_facts_has_no_empty_disclosure",
+        "test_detail_polish.DetailPolishTests.test_group_with_partial_timing_never_claims_a_complete_total"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P1"
+    },
+    {
+      "id": "N03",
+      "title": "诊断不阻塞流式或改变投递结果",
+      "dimension": "experience",
+      "basis": "product_contract",
+      "source": "docs/acceptance.md",
+      "trigger": "健康文件写入缓慢、诊断观察器异常、SDK 线程排队以及大量并发诊断样本",
+      "expected": [
+        "文件写入在后台，运行事实在主循环采集，关闭有序",
+        "统计有界且区分排队、请求和往返，诊断异常不改变业务提交或 SDK 异常"
+      ],
+      "tests": [
+        "test_detail_polish.DetailPolishTests.test_store_observer_failure_does_not_change_commit_or_read",
+        "test_detail_polish.DetailPolishTests.test_stage_samples_are_bounded_thread_safe_and_numeric",
+        "test_detail_polish.DetailAsyncTests.test_slow_health_write_runs_off_loop_and_close_is_ordered",
+        "test_detail_polish.DetailAsyncTests.test_sdk_queue_request_and_roundtrip_are_separate",
+        "test_detail_polish.DetailAsyncTests.test_sdk_observer_cannot_replace_result_or_native_exception"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu",
+        "latency_distribution"
+      ],
+      "gap": "需要实际负载的分段延迟分布；离线断言不证明历史延迟峰值已解决",
+      "acceptance_required": true,
+      "priority": "P1"
+    },
+    {
+      "id": "N04",
+      "title": "慢表情回执不能阻塞执行或终稿",
+      "dimension": "experience",
+      "basis": "new_failure_injection",
+      "source": "Pinned Hermes 0.22.1 processing hooks and dev4 latency investigation",
+      "trigger": "处理开始 API 未回执时模型完成，另一话题仍需独立执行",
+      "expected": [
+        "Agent 和 final 不等待装饰请求",
+        "迟到开始回执先于清理",
+        "队列有界且关闭时收敛"
+      ],
+      "tests": [
+        "test_response_stability.StabilityTests.test_slow_indicator_cannot_delay_agent_or_final_and_late_ack_is_removed",
+        "test_response_stability.StabilityTests.test_slow_topic_does_not_block_another_topics_indicator_cleanup",
+        "test_response_stability.StabilityTests.test_indicator_bound_dedup_and_failure_do_not_spawn_unbounded_tasks"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "源码存在同步等待路径，历史 48.9 秒不直接归因为这一 API",
+      "gap": "真实网络故障及强制退出时的原生表情恢复不在本轮离线证明范围",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "N05",
+      "title": "单任务时延不能混入启动和其他话题",
+      "dimension": "experience",
+      "basis": "new_failure_injection",
+      "source": "dev4 process-wide timing review",
+      "trigger": "两个任务交错、worker 继承旧 context、健康文件写入缓慢",
+      "expected": [
+        "显式按 delivery identity 关联",
+        "健康采样不等待文件写入",
+        "输出无消息、用户或会话标识"
+      ],
+      "tests": [
+        "test_response_stability.TimingTests.test_book_is_bounded_and_exports_no_private_identifiers",
+        "test_response_stability.StabilityTests.test_concurrent_runs_and_worker_timings_do_not_mix",
+        "test_response_stability.StabilityTests.test_slow_health_file_does_not_suspend_heartbeat_sampling",
+        "test_response_stability.StabilityTests.test_verified_closed_card_does_not_send_redundant_seal"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "无",
+      "gap": "需要重复实网样本才能评价延迟分布",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "N06",
+      "title": "恢复任务排队后必须重查终态",
+      "dimension": "experience",
+      "basis": "new_failure_injection",
+      "source": "dev5 live traces: three final readbacks and waiting writer; failing concurrent replay",
+      "trigger": "恢复任务等待 final writer，取得锁时正文和封口已确认",
+      "expected": [
+        "不重复 GET/PUT/PATCH",
+        "正文或封口未知仍执行原有恢复路径"
+      ],
+      "tests": [
+        "test_response_stability.StabilityTests.test_recovery_already_waiting_for_writer_does_not_reread_settled_final",
+        "test_core.CoreTests.test_close_unknown_keeps_confirmed_body",
+        "test_core.CoreTests.test_transient_stale_readback_recovers_without_text_fallback"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "新增回归修复前 2 次回读，修复后应为 1 次",
+      "gap": "",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "N07",
+      "title": "原生长任务进度与卡片合并",
+      "dimension": "experience",
+      "basis": "new_failure_injection",
+      "source": "native long-running heartbeat persists after completed managed card",
+      "trigger": "明确原生心跳生产者在已有卡片、无卡片、其他会话和投递失败时发送",
+      "expected": [
+        "同任务的原生公开心跳可建立或复用等待卡，正文到达后沿用原卡",
+        "审批和相同文字的普通消息不被拦截",
+        "等待卡不可用时原生提示保留并后台标记提示结束"
+      ],
+      "tests": [
+        "test_progress_notice.ProgressTests.test_visible_card_absorbs_only_heartbeat_not_approval_or_matching_text",
+        "test_progress_notice.ProgressTests.test_without_visible_card_native_notice_closes_in_background",
+        "test_progress_notice.ProgressTests.test_first_native_heartbeat_starts_one_sustained_card_before_text",
+        "test_progress_notice.ProgressTests.test_other_session_and_other_consumer_preserve_native_notice",
+        "test_progress_notice.ProgressTests.test_failed_delivery_does_not_hide_native_heartbeat",
+        "test_progress_notice.ProgressTests.test_native_only_dispatch_does_not_claim_progress"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "dev6 三分钟任务在答复完成后留有 Working 气泡",
+      "gap": "无卡片原生提示结束路径的实网故障样本待补；本版可见卡片路径见独立验收记录",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "N08",
+      "title": "长工具等待的低成本刷新与事件优先",
+      "dimension": "experience",
+      "basis": "new_failure_injection",
+      "source": "dev7 dedicated 190-second tool wait: 82 card updates and 344 Store writes",
+      "trigger": "工具长时间没有状态变化，期间到达正文、用量、工具完成、下一轮、停止或终稿",
+      "expected": [
+        "安静等待时降低整卡与持久化次数，计时采样间隔不超过10秒",
+        "正文和状态事件及时显示，停止与终稿仍直接处理",
+        "双话题刷新独立，静默任务不产生统计空卡"
+      ],
+      "tests": [
+        "test_metric_cadence.CadenceTests.test_long_wait_bounds_staleness_and_reduces_card_and_store_work",
+        "test_metric_cadence.CadenceTests.test_tool_completion_next_loop_and_new_usage_bypass_quiet_timer",
+        "test_metric_cadence.CadenceTests.test_reported_usage_during_wait_is_visible_within_two_seconds",
+        "test_metric_cadence.CadenceTests.test_body_delta_and_final_do_not_wait_for_quiet_deadline",
+        "test_metric_cadence.CadenceTests.test_stop_during_quiet_wait_freezes_current_time",
+        "test_metric_cadence.CadenceTests.test_topics_are_independent_and_silent_runs_stay_invisible",
+        "test_metric_cadence.CadenceTests.test_model_only_wait_stays_current_without_tool_events",
+        "test_metric_cadence.CadenceTests.test_confirmation_wait_uses_quiet_timer_and_resume_bypasses_it"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "dev7 long-tool-wait acceptance counters",
+      "gap": "长等待与终稿本版实网结果见独立验收记录；新版停止、并行、真实审批等待组合仍需实网样本",
+      "acceptance_required": true,
+      "priority": "P0"
+    },
+    {
+      "id": "N09",
+      "title": "缓存口径与默认可读详情",
+      "dimension": "experience",
+      "basis": "product_contract",
+      "source": "user supplied usage, tool-process and footer references; pinned Hermes native usage counters",
+      "trigger": "本轮多次模型请求、缓存为0/未知/无有效分母、跨轮累计和打开Agentloop详情",
+      "expected": [
+        "缓存命中按本轮缓存读取除以含缓存输入，子项不重复相加",
+        "未知与真实0区分；最近请求输入不冒充本轮累计用量",
+        "首次打开先看到近期调用与 Think 阶段，末尾紧凑统计默认可见；轮次仍有数量与载荷上限"
+      ],
+      "tests": [
+        "test_usage_display.UsageDisplayTests.test_turn_cache_ratio_and_total_never_double_count_subsets",
+        "test_usage_display.UsageDisplayTests.test_unknown_zero_zero_denominator_and_invalid_cache_are_distinct",
+        "test_usage_display.UsageDisplayTests.test_request_context_is_not_cumulative_usage_or_previous_turn",
+        "test_usage_display.UsageDisplayTests.test_expansion_exposes_statistics_and_call_summary_without_second_click",
+        "test_usage_display.UsageDisplayTests.test_completed_stats_freeze_usage_context_and_effort",
+        "test_usage_display.UsageDisplayTests.test_reported_call_counts_stay_visible_even_when_rounds_match",
+        "test_activity.ActivityTests.test_thousand_rounds_have_bounded_payload_and_no_fabricated_history"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "新增展示要求；不是把参考截图当作历史故障",
+      "gap": "客户端视觉与本版真实统计须独立验收；完整费用归集不在本次实现范围",
+      "acceptance_required": true,
+      "priority": "P1"
+    },
+    {
+      "id": "N10",
+      "title": "长答复保留原卡和最终正文",
+      "dimension": "experience",
+      "basis": "product_contract",
+      "source": "dev20 · local implementation and synthetic incident replay",
+      "trigger": "在代码、链接或表格中间停止一帧，工具明细把中长终稿挤出预算，或首个文本分片发送失败",
+      "expected": [
+        "只调整即时预览的 Markdown，最终正文逐字回读",
+        "优先压缩轮次明细，再按预算决定是否分段",
+        "分段交接不提前显示成功"
+      ],
+      "tests": [
+        "test_markdown_stream.MarkdownDeliveryTests.test_live_markdown_keeps_one_card_and_final_bytes",
+        "test_markdown_stream.MarkdownPreviewTests.test_long_window_reconstructs_code_and_table_context",
+        "test_markdown_stream.MarkdownPreviewTests.test_wide_window_only_tokenizes_bounded_lines_and_keeps_table_labels",
+        "test_detail_polish.DetailPolishTests.test_borderline_report_keeps_exact_body_and_usage_in_original_card",
+        "test_loop_wait_quality.SegmentedPreviewTests.test_first_segment_rejected_after_neutral_preview_handoff"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "",
+      "gap": "当前版本仍须独立飞书机器人验证。",
+      "acceptance_required": true,
+      "priority": "P1"
+    },
+    {
+      "id": "N11",
+      "title": "同话题恢复顺序和独立话题并行",
+      "dimension": "delivery",
+      "basis": "product_contract",
+      "source": "dev20 · local implementation and synthetic incident replay",
+      "trigger": "同群一个话题重复限流、原锚点撤回或回执指向其他话题，另一个话题正常",
+      "expected": [
+        "同话题等待尚未确认的前件，已确认且仅待封口时放行",
+        "其他话题可继续，原消息不可用时不投到主聊",
+        "遵守服务端退避，明确拒绝与回执未知分开计数"
+      ],
+      "tests": [
+        "test_runtime.RuntimeTests.test_backoff_orders_same_topic_across_sweeps_and_allows_other_topic",
+        "test_transport.TransportTests.test_missing_reply_anchor_never_triggers_text_or_chat_resend",
+        "test_transport.TransportTests.test_ack_from_another_topic_freezes_before_any_more_writes",
+        "test_runtime.RuntimeTests.test_unavailable_predecessor_holds_only_its_own_continuation",
+        "test_runtime.RuntimeTests.test_rate_limited_seal_leaves_confirmed_body_and_releases_lane",
+        "test_transport.TransportTests.test_retry_after_respects_long_delay_and_http_date"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "",
+      "gap": "当前版本仍须独立飞书机器人验证。",
+      "acceptance_required": true,
+      "priority": "P1"
+    },
+    {
+      "id": "N12",
+      "title": "长循环、私有思考与原生等待",
+      "dimension": "experience",
+      "basis": "product_contract",
+      "source": "dev20 · local implementation and synthetic incident replay",
+      "trigger": "早期有失败、后来出现大量慢成功和重复回调，用户选择期间模型静默或开启新的思考分段",
+      "expected": [
+        "保留关键失败和真实完成，重复调用按相邻组展示",
+        "生成阶段的公开预览和取消留存排除识别出的私有思考标签块",
+        "等待选择时降频，并在后续真实事件到达时恢复"
+      ],
+      "tests": [
+        "test_loop_wait_quality.LoopWaitQualityTests.test_old_failures_stay_visible_ahead_of_slow_successes",
+        "test_loop_wait_quality.LoopWaitQualityTests.test_mailbox_burst_keeps_failure_and_a_reported_running_call_resolution",
+        "test_loop_wait_quality.LoopWaitQualityTests.test_waiting_selection_is_consistent_and_generation_resumes",
+        "test_markdown_stream.MarkdownDeliveryTests.test_split_think_tags_cannot_enter_answer_summary_or_cancel"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "",
+      "gap": "当前版本仍须独立飞书机器人验证。",
+      "acceptance_required": true,
+      "priority": "P1"
+    },
+    {
+      "id": "N13",
+      "title": "同一用户分话题保存状态栏",
+      "dimension": "experience",
+      "basis": "product_contract",
+      "source": "dev20 · local implementation and synthetic incident replay",
+      "trigger": "同群不同话题设置不同状态栏，重启并返回旧答复，宿主只回报部分用量",
+      "expected": [
+        "精简状态栏展开一次可读模型、均速和缓存",
+        "分开显示已记录零值和未回报指标",
+        "新偏好遵循身份范围和答复快照"
+      ],
+      "tests": [
+        "test_footer_preferences.FooterControlsTests.test_native_settings_follow_topic_owner_and_snapshot_across_restart",
+        "test_footer_preferences.FooterRenderTests.test_default_and_compact_headers_keep_exact_counts_and_same_body",
+        "test_footer_preferences.FooterRenderTests.test_missing_cache_and_zero_input_are_distinct_even_in_partial_snapshots"
+      ],
+      "required_layers": [
+        "offline",
+        "isolated_feishu"
+      ],
+      "historical_evidence": "",
+      "gap": "当前版本仍须独立飞书机器人验证。",
+      "acceptance_required": true,
+      "priority": "P1"
+    }
+  ]
+}

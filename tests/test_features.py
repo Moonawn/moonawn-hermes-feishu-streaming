@@ -132,7 +132,7 @@ class UsageTests(unittest.TestCase):
             footer = card["body"]["elements"][-1]
             self.assertEqual(footer["element_id"], "metrics")
             content = json.dumps(footer, ensure_ascii=False)
-            for field in ("Agentloop", "已耗时", "模型", "Token", "输出均速", "tok/s"):
+            for field in ("Agentloop", "模型", "Token", "tok/s"):
                 self.assertIn(field, content)
             self.assertNotIn(p.body, content)
         before = render(p)
@@ -229,6 +229,7 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.current = "session_one"
         self.visible = True
         self.events, self.notices, self.panels = [], [], []
+        self.edits = []
         self.topics = 0
         async def entry(source): return NS(session_id=self.current)
         async def allowed(source, target, allow_override=False): return self.visible
@@ -243,11 +244,14 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         async def create(route, card, key):
             self.panels.append((route, card))
             return Ref("card", "panel_" + str(len(self.panels)))
+        async def update(route, ref, card, sequence):
+            self.edits.append((ref, sequence))
+            self.panels[int(ref.message_id.split("_")[-1]) - 1] = (route, card)
         async def send(route, kind, payload, key): self.notices.append(payload["text"])
         async def topic(route, title, key):
             self.topics += 1
             return "root", "server-topic-id", "reply"
-        self.service = ControlService(self.adapter, self.store, NS(create=create, _send=send, create_topic=topic), clock=lambda: 100)
+        self.service = ControlService(self.adapter, self.store, NS(create=create, update=update, _send=send, create_topic=topic), clock=lambda: 100)
         async def listing(source):
             return self.current, [{"id": "session_one", "title": "一个会话"}, {"id": "session_two", "title": "另一个会话"}]
         self.service.listing = listing
@@ -267,9 +271,23 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
 
     def click(self, label):
         card = self.panels[0][1]
-        b = next(e for e in card["body"]["elements"] if e.get("text", {}).get("content", "").startswith(label))
+        def items(node):
+            if isinstance(node, dict):
+                yield node
+                for value in node.values():
+                    yield from items(value)
+            elif isinstance(node, list):
+                for value in node:
+                    yield from items(value)
+        if label == "继续":
+            picker = next(e for e in items(card) if e.get("tag") == "select_static")
+            action = NS(tag="select_static", value=picker["behaviors"][0]["value"],
+                        option=picker["options"][0]["value"])
+        else:
+            b = next(e for e in items(card) if e.get("tag") == "button" and e["text"]["content"].startswith(label))
+            action = NS(tag="button", value=b["behaviors"][0]["value"])
         return NS(header=NS(event_id="click", app_id="app"), event=NS(
-            action=NS(value=b["behaviors"][0]["value"]), operator=NS(open_id="owner"),
+            action=action, operator=NS(open_id="owner"),
             context=NS(open_chat_id="chat", open_message_id="panel_1")))
 
     async def test_switch_retains_native_origin_and_one_shot(self):
@@ -294,6 +312,35 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         await self.service.callback(self.click("继续"))
         self.assertEqual(self.events, [])
         self.assertEqual(self.notices, [])
+
+    async def test_picker_rejects_non_switch_nonce_and_old_view_after_refresh(self):
+        picked = self.click("继续")
+        forged = self.click("继续")
+        forged.event.action.option = self.click("另开").event.action.value["moonawn_action"]
+        await self.service.callback(forged)
+        self.assertEqual(self.topics, 0)
+        await self.service.callback(self.click("刷新"))
+        await self.service.callback(picked)
+        self.assertEqual(self.events, [])
+        await self.service.callback(self.click("继续"))
+        self.assertEqual(len(self.events), 1)
+        self.assertEqual(len(self.panels), 1)
+
+    async def test_unknown_update_keeps_new_callbacks_usable_without_second_card(self):
+        apply = self.service.transport.update
+        old = self.click("状态动效")
+        async def lost_ack(*args):
+            await apply(*args)
+            raise UnknownOutcome("ACK lost")
+        self.service.transport.update = lost_ack
+        await self.service.callback(self.click("刷新"))
+        self.service.transport.update = apply
+        await self.service.callback(old)
+        self.assertTrue(self.service.motion(self.source))
+        await self.service.callback(self.click("状态动效"))
+        self.assertFalse(self.service.motion(self.source))
+        self.assertEqual([s for _, s in self.edits], [1, 2])
+        self.assertEqual(len(self.panels), 1)
 
     async def test_busy_switch_and_new_are_refused_without_interrupt(self):
         self.adapter._active_sessions["chat:thread-one"] = object()
@@ -350,6 +397,46 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.service.typing(replace(self.source, chat_id="other")))
         self.assertEqual(self.events, [])
 
+    async def test_motion_preference_is_independent_owner_scoped_and_one_shot(self):
+        await self.service.callback(self.click("打字机"))
+        self.assertTrue(self.service.motion(self.source))
+        data=self.click("状态动效")
+        await self.service.callback(data)
+        await self.service.callback(data)
+        self.assertFalse(self.service.motion(self.source))
+        self.assertFalse(self.service.typing(self.source))
+        self.assertTrue(self.service.motion(replace(self.source,user_id="other")))
+        self.assertTrue(self.service.motion(replace(self.source,chat_id="other")))
+        # Reopening the service reads the saved preference without another store.
+        restarted=ControlService(self.adapter,self.store,self.service.transport)
+        self.assertFalse(restarted.motion(self.source))
+        self.assertFalse(restarted.typing(self.source))
+        self.adapter._moonawn_profile="another-profile"
+        self.assertTrue(restarted.motion(self.source))
+        self.assertEqual(self.events,[])
+
+    async def test_style_button_checks_owner_and_duplicate_click_keeps_selection(self):
+        from unittest.mock import AsyncMock
+        self.service.transport.binding = ("app", "app", "profile")
+        upload = AsyncMock(side_effect=("img_still", "img_motion"))
+        self.service.transport.wire = NS(upload_image=upload)
+        fold = next(e for e in self.panels[0][1]["body"]["elements"] if e.get("element_id") == "display_settings")
+        buttons = [c["elements"][0] for row in fold["elements"] if "columns" in row for c in row["columns"]]
+        choice = next(b for b in buttons if b["text"]["content"] == "天青星图")
+        data = self.click("刷新")
+        data.event.action.value = choice["behaviors"][0]["value"]
+        data.event.operator.open_id = "other"
+        await self.service.callback(data)
+        self.assertEqual(self.service.header(self.source), {})
+        data.event.operator.open_id = "owner"
+        await self.service.callback(data)
+        await self.service.callback(data)
+        self.assertEqual(upload.await_count, 2)
+        self.assertEqual(self.service.header(self.source)["style"], "atlas")
+        self.assertEqual(self.service.header(replace(self.source, thread_id="other")), {})
+        self.assertEqual(len(self.panels), 1)
+        self.assertEqual(len(self.edits), 1)
+
     async def test_shutdown_drains_inflight_panel_and_rejects_new_clicks(self):
         entered, release = asyncio.Event(), asyncio.Event()
         original = self.service.transport.create
@@ -371,7 +458,8 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
     async def test_refresh_rebinds_current_without_switching(self):
         self.current = "session_two"
         await self.service.callback(self.click("刷新"))
-        self.assertEqual(len(self.panels), 2)
+        self.assertEqual(len(self.panels), 1)
+        self.assertEqual(len(self.edits), 1)
         self.assertEqual(self.events, [])
         self.assertFalse(self.panels[0][1]["config"]["streaming_mode"])
         self.assertNotIn("session_one", str(self.panels[0][1]))
@@ -474,9 +562,12 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
             host = Host()
             self.assertIsNone(await host._dispatch_busy_slash_command(event, NS(name="sessions"), key, self.source))
             self.assertIs(self.adapter._active_sessions[key], guard)
-            buttons = [e for e in self.panels[-1][1]["body"]["elements"] if e.get("tag") == "button"]
-            self.assertFalse(buttons[0].get("disabled", False))  # topic
-            self.assertTrue(all(b.get("disabled") for b in buttons[1:4]))  # new and both sessions
+            elements = self.panels[-1][1]["body"]["elements"]
+            picker = next(e for e in elements if e["tag"] == "select_static")
+            buttons = next(e for e in elements if e["tag"] == "column_set")["columns"]
+            self.assertTrue(picker["disabled"])
+            self.assertFalse(buttons[0]["elements"][0]["disabled"])  # a new topic is independent
+            self.assertTrue(buttons[1]["elements"][0]["disabled"])  # current context is busy
             self.assertEqual(calls, ["scope"])
             count = len(self.panels)
             host.denied = "denied"
@@ -505,6 +596,29 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FeatureRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_display_preferences_are_frozen_for_current_turn(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store=Store(Path(folder)/'own.db')
+            runtime=Runtime(Engine(store,FakeLark()),interval=.001)
+            preferences={'typing':False,'motion':True}
+            controls=NS(typing=lambda source:preferences['typing'],motion=lambda source:preferences['motion'])
+            adapter=NS(_moonawn=runtime,_moonawn_controls=controls)
+            scope=Scope(Route('app','app','profile','chat'),'native-session','first')
+            token=_dispatch.set(Dispatch(adapter,scope,source=Source()))
+            try:
+                first=ManagedConsumer(adapter,'chat')
+                preferences.update(typing=True,motion=False)
+                self.assertFalse(first.session.phase.typing)
+                self.assertTrue(first.session.phase.activity_motion)
+                _dispatch.set(Dispatch(adapter,replace(scope,inbound_message_id='second'),source=Source()))
+                second=ManagedConsumer(adapter,'chat')
+                self.assertTrue(second.session.phase.typing)
+                self.assertFalse(second.session.phase.activity_motion)
+            finally:
+                _dispatch.reset(token)
+                await runtime.close()
+                store.close()
+
     async def test_native_tool_details_keep_call_identity_order_and_safe_previews(self):
         display = ModuleType("agent.display")
         display.prepare_tool_preview = lambda name, args, **kw: NS(text=args.get("query", ""))

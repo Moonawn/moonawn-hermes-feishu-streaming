@@ -6,11 +6,22 @@ from html import escape
 from copy import deepcopy
 import re
 import math
+from .headers import THEMES, colors, themed_header
+from .tool_display import redact_paths
 from .model import Phase, digest
-from .telemetry import TIMELINE_LIMIT, metric_lines, metric_details, remaining_time_detail
+from .telemetry import TIMELINE_LIMIT, cache_hit, metric_lines, output_speed, remaining_time_detail, safe_model_name
 
 CARD_BYTES = 24_000  # Conservative project budget, not an asserted Feishu API limit.
+LIVE_TAIL_CHARS = 1200
+LIVE_TAIL_STEP = 800
 ACTIVITY_VISIBLE_TOOLS = 12
+_FENCE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_THINK_NAMES = ("think", "thinking", "reasoning", "thought", "reasoning_scratchpad", "思考", "反思", "推理", "推敲", "mm:think")
+_THINK_OPEN = re.compile(r"[ \t]*<(" + "|".join(_THINK_NAMES) + r")>", re.IGNORECASE)
+_THINK_TAG = re.compile(r"<(/?)(" + "|".join(_THINK_NAMES) + r")>", re.IGNORECASE)
+_INLINE = re.compile(r"\\[^\w\s]|`+|\[|\]|\(|\)")
+_PIPE = re.compile(r"(?<!\\)\|")
+_ALIGN_CELL = re.compile(r"\s*(:?)-{3,}(:?)\s*")
 
 
 class CardBudgetExceeded(ValueError):
@@ -20,7 +31,7 @@ class CardBudgetExceeded(ValueError):
 def safe_tool_label(value: str) -> str:
     """Tool chrome is public UI, never a raw command/argument/result log."""
     value = re.sub(r"(?i)(?:bearer\s+\S+|sk[-_][A-Za-z0-9_-]{8,}|(?:api[_-]?key|token|secret)\s*[:=]\s*\S+)", "[已隐藏]", str(value))
-    value = re.sub(r"(?:file://)?/(?:Users|home|opt|tmp|var|mnt|etc)/[^\s，。；]*", "[内部路径]", value)
+    value = redact_paths(value)
     value = re.sub(r"<[^>]*>", "", value)
     value = re.sub(r"[`*\[\]{}<>\\]", "", value)
     return " ".join(value.split())[:80] or "执行工具"
@@ -39,16 +50,242 @@ def literal(value):
     return text
 
 
+def _fence_marker(line):
+    end = len(line)
+    while end and line[end - 1] in "\r\n":
+        end -= 1
+    match = _FENCE.match(line, 0, end)
+    if match and (line[match.start(1)] == "~" or line.find("`", match.end(1), end) == -1):
+        return match
+    return None
+
+
+def _closes_fence(marker, fence):
+    return marker and marker[1].startswith(fence) and not marker[2].strip()
+
+
+def public_snapshot(text: str) -> str:
+    """Suppress model reasoning blocks before an assistant snapshot is retained."""
+    if "<" not in text:
+        return text
+    fence, hidden, visible = "", [], []
+    for line in text.splitlines(keepends=True):
+        if fence:
+            visible.append(line)
+            if _closes_fence(_fence_marker(line), fence):
+                fence = ""
+            continue
+        # As in the native Hermes stream, a tag starts a reasoning block
+        # at a line boundary. Tags in ordinary prose and code stay visible.
+        while hidden or (opening := _THINK_OPEN.match(line)):
+            if not hidden:
+                hidden.append(opening[1].lower())
+                line = line[opening.end():]
+            for tag in _THINK_TAG.finditer(line):
+                name = tag[2].lower()
+                if not tag[1]:
+                    hidden.append(name)
+                elif name == hidden[-1]:
+                    hidden.pop()
+                    if not hidden:
+                        line = line[tag.end():]
+                        break
+            else:
+                line = ""
+                break
+        tail = line.lstrip(" \t").lower()
+        if tail.startswith("<") and any(f"<{name}>".startswith(tail) for name in _THINK_NAMES):
+            continue  # The current snapshot may end partway through a tag.
+        if marker := _fence_marker(line):
+            fence = marker[1]
+        visible.append(line)
+    return "".join(visible)
+
+
+def _live_inline(line):
+    """Keep open code spans and link labels readable until Markdown closes."""
+    if "`" not in line and "[" not in line:
+        return line
+    tokens = list(_INLINE.finditer(line))
+    next_tick, close_tick, close_paren, parens = {}, {}, {}, []
+    for i in range(len(tokens) - 1, -1, -1):
+        token = tokens[i][0]
+        if token.startswith("`"):
+            close_tick[i] = next_tick.get(token, i)
+            next_tick[token] = i
+        elif token == ")":
+            parens.append(i)
+        elif token == "(" and parens:
+            close_paren[i] = parens.pop()
+    brackets, provisional = [], set()
+    i = 0
+    while i < len(tokens):
+        token = tokens[i][0]
+        if token.startswith("`"):
+            if close_tick[i] == i:
+                provisional.add(i)
+            i = close_tick[i]
+        elif token == "[":
+            brackets.append(i)
+        elif token == "]" and brackets:
+            opening = brackets.pop()
+            after = tokens[i].end()
+            if after == len(line):
+                provisional.add(opening)
+            elif line[after] == "(":
+                if i + 1 in close_paren:
+                    i = close_paren[i + 1]
+                else:
+                    provisional.add(opening)
+        i += 1
+    provisional.update(brackets)
+    result, pos = [], 0
+    for i in sorted(provisional):
+        token = tokens[i]
+        result.extend((line[pos:token.start()], literal(token[0])))
+        pos = token.end()
+    result.append(line[pos:])
+    return "".join(result)
+
+
+def _table_cells(line):
+    return _PIPE.split(line.strip().removeprefix("|").removesuffix("|"))
+
+
+def _table_cell_ranges(line):
+    start, end = 0, len(line)
+    while start < end and line[start].isspace():
+        start += 1
+    while end > start and line[end - 1].isspace():
+        end -= 1
+    if start < end and line[start] == "|":
+        start += 1
+    if end > start and line[end - 1] == "|":
+        end -= 1
+    for pipe in _PIPE.finditer(line, start, end):
+        yield start, pipe.start()
+        start = pipe.end()
+    yield start, end
+
+
+def _live_table_header(line, rule, limit):
+    if not _PIPE.search(rule):
+        return None
+    if len(line) + len(rule) <= limit:
+        cells = _table_cells(rule)
+        if len(_table_cells(line)) != len(cells) or not all(_ALIGN_CELL.fullmatch(cell) for cell in cells):
+            return None
+        header = _live_inline(line)
+        if len(header) + len(rule) <= limit:
+            return header, rule, len(cells)
+
+    # A copied header needs only bounded cell previews. Scan offsets in the
+    # source so a huge cell or delimiter never becomes a token list.
+    alignment = []
+    for start, end in _table_cell_ranges(rule):
+        cell = _ALIGN_CELL.fullmatch(rule, start, end)
+        if not cell or len(alignment) == limit // 16:
+            return None
+        alignment.append(cell[1] + "---" + cell[2])
+    count = len(alignment)
+    divider = "| " + " | ".join(alignment) + " |\n"
+    width = (limit - len(divider) - 3 * (count + 1) - count) // (6 * count)
+    if width < 1:
+        return None
+    labels = []
+    for start, end in _table_cell_ranges(line):
+        if len(labels) == count:
+            return None
+        label = literal(line[start:min(end, start + width)].strip()).replace("|", "&#124;")
+        labels.append(label + ("…" if end - start > width else ""))
+    if len(labels) == count:
+        return "| " + " | ".join(labels) + " |\n", divider, count
+    return None
+
+
+def _live_markdown(text, start=0):
+    """Project appendable prose, keeping enough context around a cropped block."""
+    fence, fence_open, table = "", "", None
+    lines = text.splitlines(keepends=True)
+    visible, pos, rule_index = [], 0, -1
+    for i, line in enumerate(lines):
+        end = pos + len(line)
+        at_window = start and pos <= start < end
+        cropped = pos < start < end
+        marker = _fence_marker(line)
+        in_code = bool(fence)
+        context = ""
+        if fence:
+            shown = line
+            if at_window:
+                context = fence_open
+            if _closes_fence(marker, fence):
+                fence = ""
+        elif marker:
+            table = None
+            if end == len(text) and not line.endswith(("\n", "\r")):
+                shown = line if cropped else literal(line).replace("~", "&#126;")
+            else:
+                fence, fence_open = marker[1], "" if cropped else line
+                shown = line
+        else:
+            has_pipe = bool(_PIPE.search(line))
+            if table and not has_pipe:
+                table = None
+            if at_window and table:
+                context = table[0] if i == rule_index else table[0] + table[1]
+            if not table and has_pipe and i + 1 < len(lines):
+                table = _live_table_header(line, lines[i + 1], LIVE_TAIL_CHARS if start else CARD_BYTES)
+                if table:
+                    rule_index = i + 1
+            shown = line
+            if end > start and not cropped:
+                shown = _live_inline(line)
+                if has_pipe and not table and line.lstrip().startswith("|"):
+                    shown = _PIPE.sub("&#124;", shown)
+                elif (table and i > rule_index and end == len(text) and not line.endswith(("\n", "\r"))
+                      and (not line.rstrip().endswith("|") or len(_table_cells(line)) != table[2])):
+                    shown = "\n" + _PIPE.sub("&#124;", shown)
+        if end > start:
+            if at_window:
+                if len(context) <= LIVE_TAIL_CHARS:
+                    visible.append(context)
+                elif in_code:
+                    fence_open = ""
+                if cropped:
+                    # A cut inside a long line cannot introduce new Markdown.
+                    fragment = line[start - pos:]
+                    shown = fragment if in_code else literal(fragment).replace("|", "&#124;")
+                    if table and i == rule_index:
+                        shown = table[1]
+                    elif table and i + 1 == rule_index:
+                        shown += "\n" + table[0]
+            if in_code and not fence_open:
+                shown = literal(shown)
+            visible.append(shown)
+        pos = end
+    if fence and fence_open and visible:
+        visible.extend(("" if text.endswith(("\n", "\r")) else "\n", fence))
+    return "".join(visible)
+
+
 def md(content):
     return {"tag": "markdown", "content": content, "text_size": "notation"}
 
 
-def disclosure(title, elements, *, element_id):
-    return {"tag": "collapsible_panel", "element_id": element_id, "expanded": False,
+def disclosure(title, elements, *, element_id, expanded=False):
+    is_round = element_id.startswith("loop_") and element_id != "loop_usage"
+    if is_round and elements:
+        # Supported native column container; host owns fonts and theme colors.
+        elements = [{"tag": "column_set", "flex_mode": "none", "horizontal_spacing": "0px",
+                     "padding": "0px 0px 4px 20px",
+                     "columns": [{"tag": "column", "width": "weighted", "weight": 1,
+                                  "vertical_spacing": "4px", "elements": elements}]}]
+    return {"tag": "collapsible_panel", "element_id": element_id, "expanded": expanded,
             "header": {"title": md(title),
                        "icon": {"tag": "standard_icon", "token": "down-small-ccm_outlined", "color": "grey", "size": "16px 16px"},
                        "icon_position": "right", "icon_expanded_angle": -180,
-                       "padding": "4px 0px 4px 0px"},
+                       "padding": "4px 0px 4px 0px" if is_round else "6px 0px 6px 0px"},
             "padding": "0px", "vertical_spacing": "4px", "elements": elements}
 
 
@@ -56,41 +293,106 @@ def short_elapsed(value):
     """Missing timing is not zero; measured sub-tenth intervals stay readable."""
     if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
         return '耗时未记录'
-    return '<0.1s' if value < .1 else f'{value:.1f}s'
+    return ('<1ms' if 0 < value < .001 else f'{value * 1000:.0f}ms') if value < 1 else f'{value:.1f}s'
 
 
-def tool_rows(tools, terminal):
-    """Collapse only identical successful facts, never failures or active work."""
+def tool_rows(tools, terminal, *, summary_in_header=False, show_round=False):
+    """Group adjacent successes that have the same visible facts."""
     groups = []
     for tool in tools:
-        key = tuple(tool.get(k) for k in ("label", "action", "preview", "outcome"))
-        previous = next((g for g in groups if g[0] == key and g[1][0]["state"] == "done"), None)
-        if tool["state"] == "done" and previous:
-            previous[1].append(tool)
+        state = tool["state"]
+        label = literal(safe_tool_label(tool["label"]))
+        iteration = tool.get("iteration", 0) if show_round else 0
+        action = tool.get("action", "")
+        if action.strip().casefold() in {"running", "执行中", "正在执行", "执行", "运行", tool["label"].strip().casefold()}:
+            action = ""
+        outcome = tool.get("outcome", "")
+        if state == "done" and outcome.strip().casefold() in {
+            "完成", "已完成", "读取完成", "核对完成", "成功", "done", "completed", "success"
+        }:
+            outcome = ""
+        detail = " · ".join(dict.fromkeys(literal(x) for x in (tool.get("preview") or action, outcome) if x))
+        key = (label, state, detail, iteration)
+        if state == "done" and groups and groups[-1][0] == key:
+            groups[-1][1].append(tool)
         else:
             groups.append((key, [tool]))
     rows = []
-    for _, calls in groups:
-        tool = calls[0]
-        state = tool["state"]
-        label = literal(safe_tool_label(tool["label"]))
-        status = {"done": "✓ 完成", "failed": "调用失败", "running": "状态未回传" if terminal else "执行中"}[state]
-        elapsed = sum(t.get("elapsed", 0) for t in calls)
-        timing = (f" · {'累计 ' if len(calls) > 1 else ''}{literal(short_elapsed(elapsed))}" if any("elapsed" in t for t in calls) else "")
+    for (label, state, detail, iteration), calls in groups:
+        status = {"done": "✓", "failed": "调用失败", "running": "状态未回传" if terminal else "执行中"}[state]
+        measured = [t["elapsed"] for t in calls if "elapsed" in t]
+        elapsed = sum(measured)
+        timing = (f" · {'累计 ' if len(calls) > 1 else ''}{literal(short_elapsed(elapsed))}" if measured else "")
+        if measured and len(measured) != len(calls):
+            timing = f" · 已知 {literal(short_elapsed(elapsed))}（{len(measured)}/{len(calls)} 次有计时）"
         count = f" ×{len(calls)}" if len(calls) > 1 else ""
-        action = literal(tool.get("action", ""))
-        preview = literal(tool.get("preview", ""))
-        outcome = literal(tool.get("outcome", ""))
         lead = f"**{label}{count}** · {status}{timing}"
+        if iteration:
+            lead = f"第 {iteration:02d} 轮 · {lead}"
         if state == "failed":
             lead = f"<font color='red'>{lead}</font>"
-        # The native action and preview form one compact detail line; failure
-        # suffix stays explicit instead of being hidden by parameter text.
-        detail = " · ".join(x for x in (action, preview) if x)
-        if outcome and tool.get('outcome', '').strip().casefold() not in {'完成', '已完成', '成功', 'done', 'completed', 'success'}:
-            lead += " · " + outcome
+        if summary_in_header and len(groups) == 1 and len(calls) == 1:
+            if detail:
+                rows.append(md(f"<font color='grey'>↳ {detail}</font>"))
+            continue
         rows.append(md(lead + (f"\n<font color='grey'>{detail}</font>" if detail else "")))
     return rows
+
+
+def usage_panel(metrics, *, minimal=False):
+    """The parent disclosure exposes every reported counter in one place."""
+    usage = metrics.get("usage")
+    missing = "未回报" if metrics.get("eta", {}).get("state") == "finished" else "待回报"
+    lines = []
+
+    def add(label, parts):
+        if parts:
+            lines.append(f"**{label}**  <font color='grey'>{literal(' · '.join(parts))}</font>")
+
+    if isinstance(usage, dict):
+        counts = {k: v for k, v in usage.items() if type(v) is int and v >= 0}
+
+        def tokens(key):
+            return f"{counts[key]:,}" if key in counts else missing
+
+        totals = [f"输入 {tokens('input')}", f"输出 {tokens('output')}"]
+        if "reasoning" in counts:
+            totals.append(f"含推理 {counts['reasoning']:,}")
+        add("用量", totals)
+        cache = [f"读取 {tokens('cache_read')}"]
+        if {"input", "cache_read", "cache_write"} <= counts.keys():
+            uncached = counts["input"] - counts["cache_read"] - counts["cache_write"]
+            if uncached >= 0:
+                cache.append(f"非缓存输入 {uncached:,}")
+        cache.append(f"创建 {tokens('cache_write')}")
+        hit = missing
+        if {"input", "cache_read"} <= counts.keys():
+            hit = cache_hit(counts) or ("不可计算（输入为 0）" if counts["input"] == 0 else "不可计算")
+        add("缓存", [*cache, f"命中 {hit}"])
+    else:
+        add("用量", [missing])
+        add("缓存", [f"命中 {missing}"])
+
+    if minimal:
+        model = safe_model_name(metrics.get("model")) or missing
+        speed = output_speed(metrics) or ("不可计算" if isinstance(usage, dict) and "output" in usage else missing)
+        add("执行", [f"模型 {model}", f"输出均速 {speed}"])
+
+    calls = []
+    if metrics.get("api_calls") is not None:
+        calls.append(f"API {metrics['api_calls']} 次")
+    if metrics.get("tools_done") is not None and metrics.get("tools_started") is not None:
+        calls.append(f"工具回传 {metrics['tools_done']}/{metrics['tools_started']}")
+    add("调用", calls)
+    request = []
+    context = metrics.get("request_context")
+    if isinstance(context, dict) and isinstance(context.get("input"), int) and isinstance(context.get("limit"), int) and context["limit"] > 0:
+        used, limit = context["input"], context["limit"]
+        request.append(f"最近输入 {used:,} / {limit:,}（{used / limit:.1%}）")
+    if metrics.get("reasoning_effort"):
+        request.append(f"推理强度 {metrics['reasoning_effort']}")
+    add("请求", request)
+    return {**md("\n".join(lines)), "element_id": "usage_summary"}
 
 
 def activity_rows(phase, metrics):
@@ -100,111 +402,236 @@ def activity_rows(phase, metrics):
     Model intervals are callback boundaries, not private reasoning transcripts.
     """
     groups = {}
-    for tool in list(phase.tools.values())[-ACTIVITY_VISIBLE_TOOLS:]:
+    retained = [tool for key, tool in phase.tools.items() if key != "approval"][-ACTIVITY_VISIBLE_TOOLS:]
+    for tool in retained:
         groups.setdefault(tool.get("iteration", 0), []).append(tool)
     observations = {s["iteration"]: s for s in metrics.get("timeline", [])[-TIMELINE_LIMIT:]}
     current = metrics.get("iteration", 0)
     iterations = sorted(set(groups) | set(observations) | ({current} if current else set()))[-TIMELINE_LIMIT:]
     rows, shown = [], 0
-    # Older important calls stay visible without reintroducing all old rounds.
-    earlier = [t for t in phase.tools.values() if t.get("iteration", 0) not in iterations]
-    notable = [t for t in earlier if t["state"] != "done" or t.get("elapsed", 0) >= 10][:3]
-    if notable:
-        rows.append(disclosure("**较早关键调用** · 异常／未回传／耗时较长", tool_rows(notable, phase.terminal), element_id="loop_important"))
-        shown += len(notable)
-    failed = sum(t["state"] == "failed" for t in phase.tools.values())
-    active = sum(t["state"] == "running" for t in phase.tools.values())
-    if failed:
-        rows.append(md(f"<font color='red'>{failed} 次工具调用失败</font> · 展开对应轮次查看原因"))
-    elif active and not phase.terminal:
-        rows.append(md(f"正在执行 {active} 项工具调用"))
-    remaining = remaining_time_detail(metrics)
-    if remaining:
+    if metrics.get("progress") and not phase.terminal:
+        from .tool_display import safe_detail
+        rows.append(md("进展 · " + literal(safe_detail(metrics["progress"], 180))))
+    # Older retained exceptions get a disclosure after the recent rounds.
+    earlier = [t for t in retained if t.get("iteration", 0) not in iterations
+               and (t["state"] != "done" or t.get("elapsed", 0) >= 10)]
+    priority = {"failed": 2, "running": 1, "done": 0}
+    critical = sorted(range(len(earlier)), key=lambda i: (priority[earlier[i]["state"]], i), reverse=True)[:3]
+    notable = [earlier[i] for i in sorted(critical)]
+    status, _, _ = stage_display(phase)
+    wait = {"待选择": "等待选择", "待确认": "等待确认"}.get(status)
+    if wait:
+        rows.append(md(f"{wait} · 暂停估时"))
+    elif not phase.terminal and metrics.get("eta", {}).get("state") in {"estimate", "overdue"}:
+        remaining = remaining_time_detail(metrics)
         rows.append(md(remaining))
+    if current > len(iterations):
+        rows.append(md(f"<font color='grey'>共 {current} 轮 · 显示最近 {len(iterations)} 轮</font>"))
     for iteration in iterations:
         tools = groups.get(iteration, [])
         step = observations.get(iteration)
         number = f"{iteration:02d}" if iteration else "—"
-        model = f"思考／生成 {literal(short_elapsed(step.get('model_elapsed')))}" if step else "模型阶段未记录"
+        model = f"Think {literal(short_elapsed(step.get('model_elapsed')))}" if step else "Think 未记录"
         total = max(len(tools), step.get("tools_started", 0) if step else 0)
-        details = tool_rows(tools, phase.terminal)
+        details = tool_rows(tools, phase.terminal, summary_in_header=total == 1)
         shown += len(tools)
         if total == 1 and len(tools) == 1:
             tool = tools[0]
-            state = {"done": "✓", "failed": "!", "running": "未回传" if phase.terminal else "执行中"}[tool["state"]]
-            end = literal(safe_tool_label(tool["label"])) + " " + state
+            state = {"done": "✓", "failed": "调用失败", "running": "状态未回传" if phase.terminal else "执行中"}[tool["state"]]
+            label = literal(safe_tool_label(tool["label"]))
             if "elapsed" in tool:
-                end += ' ' + literal(short_elapsed(tool['elapsed']))
+                label += ' ' + literal(short_elapsed(tool['elapsed']))
+            state_color = {"done": "green", "failed": "red", "running": "grey"}[tool["state"]]
+            end = f"**{label}** · <font color='{state_color}'>{state}</font>"
         elif total:
-            done = step.get("tools_done", 0) if step else sum(t["state"] != "running" for t in tools)
+            done = max(sum(t["state"] != "running" for t in tools), step.get("tools_done", 0) if step else 0)
             failed = sum(t["state"] == "failed" for t in tools)
-            end = f"工具 {done}/{total}" + (f" · {failed} 次失败" if failed else "")
+            end = f"工具 {done}/{total}"
+            if failed:
+                end += f" · {'至少 ' if total > len(tools) else ''}{failed} 次失败"
         else:
-            end = ({"final": "答复完成", "cancel": "已停止", "error": "执行未完成"}.get(phase.terminal)
-                   if iteration == current else None) or ("等待选择" if phase.status == "waiting" else "生成中" if step and step.get("model_active") else "本轮结束" if step and step.get("ended") else "阶段待回报")
-        title = f"<font color='grey'>{number}</font>  {model}  <font color='grey'>→</font>  {end}"
+            if iteration == current and (phase.terminal or wait):
+                end = wait or status
+            elif step and step.get("model_active"):
+                end = "生成中"
+            elif step and step.get("ended"):
+                end = "本轮结束"
+            else:
+                end = "阶段待回报"
+        title = f"<font color='grey'>{number}  {model}  →</font>  {end}"
         if total > len(tools):
-            details.append(md(f"本轮 {total} 次调用，仅保留 {len(tools)} 条关键或近期摘要。"))
-        # One compact line per round. Secondary details are independently closed.
-        rows.append(disclosure(title, details, element_id=f"loop_{iteration}") if details else md(title))
-    count = ("至少 " if phase.tool_count_capped else "") + str(phase.tool_count)
-    if (current > len(iterations) or phase.tool_count > shown or phase.tool_count_capped):
-        rows.append(md(f"共 {current or '—'} 轮 · {count} 次调用 · 展示最近 {len(iterations)} 轮与 {shown} 条留存摘要"))
-    if not rows:
-        rows = [md("本轮未调用工具。" if phase.terminal else "等待原生阶段事件。")]
-    facts = metric_details(metrics)
-    if facts:
-        # Avoid repeating the loop header/ETA; token subitems are useful on
-        # demand but do not compete with execution progress.
-        facts = [line for line in facts[1:] if not line.startswith(("预计", "耗时已超出", "等待确认"))]
-        facts.insert(0, f"API 已返回 {metrics.get('api_calls', 0)} 次 · 工具已回传 {metrics.get('tools_done', 0)}/{metrics.get('tools_started', 0)}")
-        rows.append(disclosure("用量与耗时依据", [md("\n".join(literal(x) for x in facts))], element_id="loop_usage"))
+            details.append(md(f"保留 {len(tools)} / {total} 项摘要"))
+        expanded = (current <= TIMELINE_LIMIT or iteration == current
+                    or any(t["state"] in {"failed", "running"} for t in tools))
+        rows.append(disclosure(title, details, element_id=f"loop_{iteration}", expanded=expanded) if details else md(title))
+    if notable:
+        old_failures = sum(t['state'] == 'failed' for t in notable)
+        failures = f" · {old_failures} 失败" if old_failures else ''
+        rows.append(disclosure(f"较早关键调用 {len(notable)} 项{failures}", tool_rows(notable, phase.terminal, show_round=True),
+                               element_id="loop_important"))
+        shown += len(notable)
+    count = max(phase.tool_count - ("approval" in phase.tools), metrics.get("tools_started") or 0)
+    if count > shown or phase.tool_count_capped:
+        lead = "至少" if phase.tool_count_capped else "已记录"
+        rows.append(md(f"<font color='grey'>{lead} {count} 次调用 · 保留 {shown} 项摘要</font>"))
+    if rows:
+        rows.append({'tag': 'hr'})
+    rows.append(usage_panel(metrics, minimal=phase.compact_footer))
     return rows
 
 
-def render(phase: Phase, *, ripple_key: str = "") -> dict:
-    labels = {"thinking": "正在思考", "working": "正在整理", "waiting": "等待你的选择"}
-    status = {"final": "答复完成", "cancel": "已停止", "error": "本次执行未完成"}.get(
-        phase.terminal, labels[phase.status])
+def stage_display(phase):
+    """Resolve the badge and its companion line from the same observed event state."""
+    if phase.terminal:
+        if phase.terminal == "final" and phase.mode == "text":
+            return "分段答复", "neutral", ""
+        label = {"final": "答复完成", "cancel": "已停止", "error": "本次执行未完成"}.get(phase.terminal, "已结束")
+        return label, "red" if phase.terminal == "error" else "neutral", ""
+    if phase.seal == "closed":
+        return "已结束", "neutral", ""
+    if phase.clarify_prompt:
+        return "待选择", "orange", ""
+    if (phase.metrics or {}).get("eta", {}).get("state") == "finished":
+        return "正在定稿", "neutral", ""
+    if phase.metrics and phase.metrics.get("waiting"):
+        return "待确认", "orange", "等待你的确认"
+    if phase.status == "waiting":
+        return "待选择", "orange", "等待你的选择"
+    running = [tool for key, tool in phase.tools.items() if key != "approval" and tool["state"] == "running"]
+    if running:
+        names = []
+        for tool in running:
+            label = safe_tool_label(tool["label"])
+            if label not in names:
+                names.append(label)
+        visible = [name if len(name) <= 24 else name[:23] + "…" for name in names[:2]]
+        if len(names) > len(visible):
+            visible.append("…")
+        lead = "执行中"
+        if len(running) > 1:
+            lead = "并行调用" if phase.tool_count > len(phase.tools) else f"并行 {len(running)} 项"
+        return "调用中", "blue", f"{lead} · " + "、".join(visible)
+    if phase.body:
+        return "回复中", "turquoise", "等待后续输出"
+    return "待首字", "turquoise", "等待首段回复"
+
+
+def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy_key: str = "") -> dict:
+    metrics = dict(phase.metrics or {})
+    status, tag_color, detail = stage_display(phase)
+    waiting = bool(phase.clarify_prompt or phase.status == "waiting" or metrics.get("waiting"))
     if phase.identity.phase:
         status = f"补充答复 {phase.identity.phase} · {status}"
-    if not phase.terminal and phase.status != "waiting" and any(t["state"] == "running" for t in phase.tools.values()):
-        status = "工具执行中"
-    ornament = "<font color='blue'>✦</font>  **HERMES**  <font color='grey'>/  " + status + "</font>"
-    elements = [{"tag": "markdown", "element_id": "status", "content": ornament, "text_size": "notation"}]
+
+    style = phase.header.get("style", "galaxy")
+    themed = style in THEMES
+    short_reply = (phase.terminal == "final" and phase.mode == "card" and 0 < len(phase.body) <= 60
+                   and "\n" not in phase.body and metrics.get("elapsed", 0) <= 8
+                   and not phase.tool_count and not phase.tools and not phase.identity.phase
+                   and metrics.get("iteration", 0) in (0, 1))
+    brand = md("<font color='green'>✦</font>  **HERMES**" if short_reply else
+               "<font color='cus-2'>✦</font>  <font color='cus-1'>**HERMES**</font>")
+    brand["text_size"] = "notation" if short_reply else "normal_v2"
+    columns = [{"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center",
+                "elements": [brand]}]
+    # The final event can precede the streaming seal acknowledgement.
+    animate = phase.activity_motion and not phase.terminal and phase.seal == "open" and not waiting and metrics.get("eta", {}).get("state") != "finished"
+    art_key = galaxy_key if animate and galaxy_key else masthead_key
+    if art_key and not short_reply:
+        engraving = {"tag": "img", "img_key": art_key, "alt": {"tag": "plain_text", "content": ""},
+                    "scale_type": "fit_horizontal", "transparent": True, "preview": False}
+        columns[0]["weight"] = 2
+        columns.append({"tag": "column", "width": "weighted", "weight": 3,
+                        "vertical_align": "center", "elements": [engraving]})
+    badge = md(f"<text_tag color='{tag_color}'>{status}</text_tag>" if (themed or not short_reply) else
+               f"<font color='grey'>{status}</font>")
+    columns.append({"tag": "column", "width": "auto", "vertical_align": "center", "elements": [badge]})
+    elements = [{"tag": "column_set", "element_id": "status", "flex_mode": "none", "columns": columns,
+                 "padding": "0px" if short_reply else "7px 12px 7px 12px", "horizontal_spacing": "8px",
+                 **({} if short_reply else {"background_style": "cus-0"})}]
+    if themed:
+        art = (phase.header.get("gif") if animate else "") or phase.header.get("png", "")
+        elements[0] = themed_header(style, literal(phase.header.get("title", "")), art, badge, layout=phase.header_layout)
+        if short_reply:
+            elements[0]["padding"] = "2px 8px 2px 8px"
+    # A character costs at least one encoded byte. Skip full serialization for
+    # clearly oversized snapshots. The Phase always retains the complete body.
+    large_body = len(phase.body) > CARD_BYTES
+    if large_body and phase.terminal:
+        raise CardBudgetExceeded("full content exceeds project card budget")
     if phase.body:
-        elements.append({"tag": "markdown", "element_id": "answer", "content": phase.body, "text_size": "normal_v2"})
+        answer = {"tag": "markdown", "element_id": "answer",
+                  "content": (phase.body if phase.terminal else "" if large_body else _live_markdown(phase.body)),
+                  "text_size": "normal_v2"}
+        elements.append(answer)
+    if phase.clarify_prompt and not phase.terminal:
+        elements.append({"tag": "markdown", "element_id": "clarify_prompt", "content": literal(phase.clarify_prompt),
+                         "text_size": "normal_v2"})
+    if detail:
+        continuation = {**md(f"<font color='grey'>{literal(detail)}</font>"), "element_id": "stream_state"}
+        if animate and ripple_key:
+            continuation["icon"] = {"tag": "custom_icon", "img_key": ripple_key}
+        elements.append(continuation)
     if phase.terminal in {"cancel", "error"}:
         elements.append({"tag": "markdown", "element_id": "notice", "text_size": "notation",
                          "content": "已有内容已保留。" if phase.body else "本次未生成完整答复。"})
-    metrics = dict(phase.metrics or {})
     if phase.terminal:
         metrics["eta"] = {**metrics.get("eta", {}), "state": "finished"}
     # The summary IS the disclosure header: one footer line, no second panel.
-    line = metric_lines(metrics)[0]
-    content = escape(line).replace("_", "&#95;")
-    parts = content.split(" · ")
-    parts[1] = f"**{parts[1]}**"
-    parts[2] = re.sub(r"^Token ([\d,]+)", r"Token **\1**", parts[2])
-    loop = str(metrics["iteration"]) if metrics.get("iteration") else "待启动"
-    title = "<font color='grey'>**Agentloop " + loop + "** · " + " · ".join(parts) + "</font>"
+    compact = bool(phase.identity.route.thread)
+    line = metric_lines(metrics, compact=compact, minimal=phase.compact_footer)[0]
+    content = literal(line)
+    loop = str(metrics["iteration"]) if metrics.get("iteration") else "—" if compact else "待启动"
+    title = f"**Agentloop {loop}**<font color='grey'> · {content}</font>"
     rows = activity_rows(phase, metrics)
     elements.append({"tag": "hr", "element_id": "metrics_rule"})
     elements.append(disclosure(title, rows, element_id="metrics"))
-    active = not phase.terminal and phase.seal != "closed" and phase.status != "waiting"
-    title_node = elements[-1]["header"]["title"]
-    if ripple_key and active and phase.typing:
-        title_node["icon"] = {"tag": "custom_icon", "img_key": ripple_key}
-    else:
-        # Static terminal/waiting/reduced-motion fallback; no frame timer or API writes.
-        title_node["content"] = ("✓ " if phase.terminal == "final" else "• ") + title_node["content"]
+    if phase.terminal == "final" and phase.mode == "card":
+        elements[-1]["header"]["title"]["content"] = "✓ " + title
     doc = {"schema": "2.0", "config": {"update_multi": True, "streaming_mode": phase.seal != "closed" and phase.typing,
-                                         "summary": {"content": summary_text(phase.body) or status},
+                                         "summary": {"content": summary_text(phase.body[:1024]) or status},
                                          "streaming_config": {"print_frequency_ms": {"default": 50},
                                                               "print_step": {"default": 2}, "print_strategy": "fast"}},
-           "body": {"direction": "vertical", "padding": "16px 16px 12px 16px", "vertical_spacing": "12px", "elements": elements}}
-    if len(json.dumps(doc, ensure_ascii=False).encode()) > CARD_BYTES:
-        raise CardBudgetExceeded("full content exceeds project card budget")
+           "body": {"direction": "vertical", "padding": "12px 12px 10px 12px" if compact else "16px 16px 12px 16px", "vertical_spacing": "4px" if short_reply else "10px", "elements": elements}}
+    if not short_reply:
+        doc["config"]["style"] = {"color": {
+            "cus-0": {"light_mode": "rgba(29,59,53,1)", "dark_mode": "rgba(34,64,58,1)"},
+            "cus-1": {"light_mode": "rgba(247,246,230,1)", "dark_mode": "rgba(247,246,230,1)"},
+            "cus-2": {"light_mode": "rgba(235,205,143,1)", "dark_mode": "rgba(235,205,143,1)"},
+        }}
+    if themed:
+        doc["config"]["style"] = {"color": colors(THEMES[style])}
+    if large_body or len(json.dumps(doc, ensure_ascii=False).encode()) > CARD_BYTES:
+        if phase.terminal and not large_body:
+            # Keep a borderline report on its original card. Drop the verbose
+            # per-round drilldowns first; the original answer, critical calls
+            # and usage counters still participate in the final byte check.
+            compact_rows = []
+            for row in rows:
+                round_id = row.get("element_id", "").removeprefix("loop_")
+                if row.get("tag") == "collapsible_panel" and round_id.isdecimal():
+                    compact_rows.append(md(row["header"]["title"]["content"]))
+                else:
+                    compact_rows.append(row)
+            if compact_rows != rows:
+                elements[-1]["elements"] = [md("长文优先展示正文，轮次按摘要呈现。"), *compact_rows]
+                if len(json.dumps(doc, ensure_ascii=False).encode()) <= CARD_BYTES:
+                    return doc
+        if phase.terminal or len(phase.body) <= LIVE_TAIL_CHARS:
+            raise CardBudgetExceeded("full content exceeds project card budget")
+        # Keep a stable beginning while new tokens arrive. Moving the window
+        # changes the notice (hence the structure hash) and resets the body in
+        # one whole-card update. Within a window CardKit gets appendable text.
+        start = ((len(phase.body) - LIVE_TAIL_CHARS + LIVE_TAIL_STEP - 1) // LIVE_TAIL_STEP) * LIVE_TAIL_STEP
+        if phase.body[start - 1] != "\n":
+            boundary = phase.body.find("\n", start, start + LIVE_TAIL_STEP // 4)
+            if boundary >= 0:
+                start = boundary + 1
+        answer["content"] = _live_markdown(phase.body, start)
+        notice = md(f"长文预览 · 第 {start + 1:,} 字起")
+        elements.insert(elements.index(answer), {**notice, "element_id": "long_preview_notice"})
+        if len(json.dumps(doc, ensure_ascii=False).encode()) > CARD_BYTES:
+            raise CardBudgetExceeded("card details exceed project card budget")
     return doc
 
 
@@ -242,7 +669,11 @@ def feishu_markdown_projection(text: str) -> str:
                     (table(after) and prev.strip() and not heading(prev) and not list_item(prev)
                      and not table(prev) and i - 1 not in rules) or
                     (i - 1 in rules and not after.startswith(("|", "#"))) or
-                    (list_item(after) and prev.rstrip().endswith(("：", ":"))
+                    # CardKit also joins a standalone bold list introduction
+                    # to its first item. Only this observed boundary changes;
+                    # list contents and ordinary paragraph spacing stay exact.
+                    (list_item(after) and (prev.rstrip().endswith(("：", ":"))
+                     or re.fullmatch(r"\*\*[^\n]+\*\*\n?", prev))
                      and not heading(prev) and not table(prev) and not list_item(prev)) or
                     (list_item(prev) and not list_item(after) and i + 1 not in rules
                      and not heading(after) and not table(after))):
@@ -308,6 +739,58 @@ def structure_fingerprint(card: dict) -> str:
     return fingerprint(normalized)
 
 
+def _markdown_blocks(text, size):
+    """Ranges of fenced blocks and contiguous pipe-table rows that fit one message."""
+    fence = ""
+    start, offset = 0, 0
+    table = False
+    for line in text.splitlines(keepends=True):
+        end = offset + len(line)
+        stripped = line.rstrip("\r\n").lstrip(" ")
+        if table and not stripped.startswith("|"):
+            if offset - start <= size:
+                yield start, offset
+            table = False
+        marker = re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", line.rstrip("\r\n"))
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                if end - start <= size:
+                    yield start, end
+                fence = ""
+        elif marker:
+            fence, start = marker[1], offset
+        elif stripped.startswith("|") and not table:
+            table, start = True, offset
+        offset = end
+    if (table or fence) and offset - start <= size:
+        yield start, offset
+
+
 def chunks(text: str, size: int = 3000) -> list[str]:
-    """Lossless Unicode slices, including whitespace; no Markdown rewriting."""
-    return [text[i:i + size] for i in range(0, len(text), size)]
+    """Prefer a paragraph or line boundary in the latter half of each part."""
+    if size < 1:
+        raise ValueError("chunk size must be positive")
+    if len(text) <= size:
+        return [text] if text else []
+    blocks = _markdown_blocks(text, size)
+    block = next(blocks, None)
+    parts, start = [], 0
+    while len(text) - start > size:
+        end = start + size
+        if size > 1 and text[end - 1:end + 1] == "\r\n":
+            end -= 1
+        low = start + size // 2
+        lf = text.rfind("\n\n", low, end)
+        crlf = text.rfind("\n\r\n", low, end)
+        paragraph = max(lf + 2 if lf >= 0 else 0, crlf + 3 if crlf >= 0 else 0)
+        line = text.rfind("\n", low, end)
+        cut = paragraph or (line + 1 if line >= 0 else end)
+        while block and block[1] <= cut:
+            block = next(blocks, None)
+        if block and block[0] < cut:
+            cut = block[0] if start < block[0] else block[1]
+        parts.append(text[start:cut])
+        start = cut
+    if start < len(text):
+        parts.append(text[start:])
+    return parts

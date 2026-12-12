@@ -38,6 +38,7 @@ class DocumentedAPI:
         if fault == "rate": return HTTPResult(429, {"code": 230020}, {"retry-after": "2"})
         if fault == "permission": return HTTPResult(400, {"code": 230027})
         if fault == "moderation": return HTTPResult(400, {"code": 230028})
+        if fault == "missing_message": return HTTPResult(400, {"code": 99992354})
         if fault == "unrecognized": return HTTPResult(200, {"ok": True, "data": {}})
         if fault == "network": raise OSError("secret=DO_NOT_LEAK")
         if operation == "entity":
@@ -106,6 +107,35 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def sync(self):
         return await self.engine.sync(self.identity.key)
+
+    async def test_missing_reply_anchor_never_triggers_text_or_chat_resend(self):
+        self.event("final", "只属于这个话题的答复")
+        self.wire.fail("send", "missing_message")
+        phase = await self.sync()
+        self.assertEqual(phase.delivery, "withdrawn")
+        await self.sync()
+        sends = [(path, body) for method, path, body in self.wire.requests if method == "POST" and "/im/" in path]
+        self.assertEqual(len(sends), 1)
+        self.assertTrue(sends[0][0].endswith("/anchor/reply"))
+        self.assertTrue(sends[0][1]["reply_in_thread"])
+
+    async def test_retry_after_respects_long_delay_and_http_date(self):
+        for value in ("120", "Thu, 01 Jan 1970 00:03:40 GMT"):
+            async def throttled(method, path, body):
+                return HTTPResult(429, {"code": 230020}, {"Retry-After": value})
+            with self.subTest(value=value), patch.object(self.wire, "request", throttled):
+                with self.assertRaises(RateLimited) as ctx:
+                    await self.transport.read(self.route, Ref("card", "mid"))
+                self.assertEqual(ctx.exception.retry_after, 120)
+
+    async def test_ack_from_another_topic_freezes_before_any_more_writes(self):
+        self.wire.route = replace(self.route, thread="different-topic")
+        self.event("final", "此话题的正文")
+        with self.assertRaises(Conflict):
+            await self.sync()
+        before = len(self.wire.requests)
+        self.assertEqual((await self.sync()).delivery, "attention")
+        self.assertEqual(len(self.wire.requests), before)
 
     async def test_documented_create_body_update_close_and_exact_read(self):
         self.event("snapshot", "开头")
@@ -299,6 +329,23 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_workshop_list_fact_damage_is_not_format_normalization(self):
         phase, _, _ = await self._run_projection_fixture(fixture_name="workshop", transform=lambda s:s.replace('13 人', '99 人'))
+        self.assertEqual(phase.mode, "text")
+
+    async def test_real_bold_list_intro_keeps_long_answer_in_one_card(self):
+        phase, expected, _ = await self._run_projection_fixture(fixture_name="bold_list")
+        self.assertEqual((phase.mode, phase.delivery, phase.seal), ("card", "confirmed", "closed"))
+        self.assertEqual(len(self.wire.messages), 1)
+        self.assertTrue(self.engine.confirmed(self.identity, expected))
+
+    async def test_bold_list_item_damage_still_uses_lossless_fallback(self):
+        phase, expected, _ = await self._run_projection_fixture(
+            fixture_name="bold_list", transform=lambda s: s.replace("状态：未开始", "状态：已完成"))
+        self.assertEqual((phase.mode, phase.delivery, phase.seal), ("text", "confirmed", "closed"))
+        self.assertTrue(self.engine.confirmed(self.identity, expected))
+
+    async def test_bold_list_fixture_does_not_allow_arbitrary_paragraph_joining(self):
+        phase, _, _ = await self._run_projection_fixture(
+            fixture_name="bold_list", transform=lambda s: s.replace("结论失真。\n\n核对", "结论失真。\n核对"))
         self.assertEqual(phase.mode, "text")
 
     async def test_normal_brief_changed_fact_cannot_confirm_card(self):

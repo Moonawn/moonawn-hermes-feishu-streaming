@@ -4,7 +4,7 @@
 
 ## 使用方式
 
-发送 `/sessions` 打开会话工作台。默认列出本来源可见的最近 10 个 Hermes 会话，包括未命名会话；选择“继续”切换上下文。“新建当前会话”建立新会话。“另开独立话题”创建飞书话题，可以在原任务继续执行时处理另一项任务。群聊中的 @ 规则仍按原生入站权限执行。
+发送 `/sessions` 打开会话工作台。默认列出本来源可见的最近 10 个 Hermes 会话，包括未命名会话；从“切换会话”下拉列表选择要继续的历史，当前会话只在标题显示一次。“新建会话”建立新会话。“另开话题”创建飞书话题，可以在原任务继续执行时处理另一项任务。群聊中的 @ 规则仍按原生入站权限执行。
 
 运行中无参数 `/sessions` 仍可打开面板，先经过原生 slash ACL，再进入原生 profile scope。带参数 `/sessions` 与其他忙时命令保留宿主行为。执行中的原会话禁止从面板原地新建或切换。Hermes 的原生 `/new` 会中断当前运行，面板在入口与命令实际执行前检查两次，避免这个副作用。手动输入原生命令仍保留 Hermes 原有语义。
 
@@ -59,3 +59,13 @@
 - [JSON 2.0 按钮](https://open.feishu.cn/document/uAjLw4CM/ukzMukzMukzM/feishu-cards/card-json-v2-components/interactive-components/button)：直接置于 elements、behaviors callback 与 disabled。
 - [卡片回传交互](https://open.feishu.cn/document/feishu-cards/card-callback-communication)：3 秒 ACK、operator 和消息上下文。
 - [回复消息](https://open.feishu.cn/document/server-docs/im-v1/message/reply)：reply_in_thread、返回 thread_id 与不支持话题的错误。
+
+### 卡头风格
+
+在飞书发送 `/sessions`，展开「显示设置」，可选地平晨光、月相手札、黄铜星仪、极光帷幕、天青星图、双星凌日，也可恢复原版星系。群聊按原有规则 @ 机器人。风格按用户、群聊和话题保存，从下一条答复生效。原版星系是默认值。
+
+也可以发送 `/sessions style 天青星图 星图笔记` 设置风格和标题。六款新风格默认留空品牌名，省略标题会沿用当前标题，传入 `-` 可清空。首次选用时上传该风格的 GIF 和 PNG，确认两份素材后保存设置。动画只用于生成期间，等待用户、停止、失败和最终答复均使用对应静帧。
+
+长标题会在窄列布局中独占一行，保留完整文字。无品牌时星仪徽记靠近状态。飞书消息携带创建时间时，插件沿用平台原始发送时刻。需要按业务时区理解“今天”的 profile 可使用 Hermes 原生的 `timezone` 与 `gateway.message_timestamps.enabled`，群聊的业务答复约定可在 `platforms.feishu.channel_prompts` 中按群配置。
+
+面板将另开话题、新建会话与刷新放在同一行。刷新和更改显示偏好会更新原面板，仍在执行的会话会显示状态并禁用原地切换。

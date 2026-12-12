@@ -50,6 +50,48 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.store = Store(self.path)
         self.engine = Engine(self.store, self.fake)
 
+    async def test_long_preview_keeps_tail_and_clarification_in_same_card(self):
+        self.engine.masthead_key, self.engine.galaxy_key = "still", "animated"
+        for seq, text in enumerate(("初稿", "内容" * 5200, "内容" * 5200 + "。"), 1):
+            phase = self.emit("snapshot", text, seq=seq)
+            await self.sync()
+            card = self.fake.cards[phase.card_id]["card"]
+            self.assertTrue(text.endswith(body_text(card)))
+            self.assertIn("animated", json.dumps(card))
+        self.assertEqual(self.fake.history[-1][0], "update_body")
+        self.assertLessEqual(len(body_text(card)), 1200)
+        self.assertTrue(any(e.get("element_id") == "long_preview_notice" for e in card["body"]["elements"]))
+        self.emit("snapshot", text + "补" * 800, seq=4)
+        await self.sync()
+        self.assertEqual(self.fake.history[-1][0], "update")
+        self.emit("clarify", "继续读取哪一段？", seq=5)
+        await self.sync()
+        card = self.fake.cards[phase.card_id]["card"]
+        self.assertIn("继续读取哪一段？", json.dumps(card, ensure_ascii=False))
+        self.assertNotIn("animated", json.dumps(card))
+        self.assertIn("still", json.dumps(card))
+        self.assertTrue(phase.clarify_ack)
+        self.emit("final", "结论明确。", seq=6)
+        await self.sync()
+        self.assertEqual((phase.delivery, phase.seal, len(self.fake.cards)), ("confirmed", "closed", 1))
+        self.assertEqual(body_text(self.fake.cards[phase.card_id]["card"]), "结论明确。")
+        self.assertFalse(self.fake.messages)
+
+    async def test_oversize_cancel_preserves_status_and_exact_parts_after_restart(self):
+        text = ("甲" * 300 + "\n\n") * 120 + "尾标"
+        phase = self.emit("snapshot", text)
+        await self.sync()
+        self.emit("cancel", seq=2)
+        await self.sync()
+        card = self.fake.cards[phase.card_id]["card"]
+        self.assertIn("已停止", json.dumps(card, ensure_ascii=False))
+        self.assertNotIn("答复完成", json.dumps(card, ensure_ascii=False))
+        self.assertEqual("".join(m["text"] for m in self.fake.messages.values()), text)
+        count = self.fake.counts["send_text"]
+        self.restart()
+        phase = await self.sync()
+        self.assertEqual((phase.delivery, phase.seal, self.fake.counts["send_text"]), ("confirmed", "closed", count))
+
     async def test_final_exact_and_single_card(self):
         self.emit("snapshot", "前缀")
         await self.sync()
@@ -59,6 +101,43 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p.seal, "closed")
         self.assertEqual(self.fake.counts["create"], 1)
         self.assertFalse(self.engine.confirmed(self.identity, "不同正文"))
+
+    async def test_live_final_is_static_before_readback_and_still_needs_proof(self):
+        self.engine.masthead_key, self.engine.galaxy_key = "still", "motion"
+        self.emit("snapshot", "生成中的一段正文")
+        await self.sync()
+        p = self.emit("final", "完成的标题\n这里是完整的最终正文。", seq=2)
+        original = self.fake.read
+        frames = []
+        async def read(route, ref):
+            card = self.fake.cards[ref.card_id]["card"]
+            frames.append((str(card["body"]["elements"][0]), p.delivery))
+            return await original(route, ref)
+        self.fake.read = read
+        await self.sync()
+        self.assertEqual(len(frames), 1)
+        self.assertIn("still", frames[0][0])
+        self.assertNotIn("motion", frames[0][0])
+        self.assertEqual(frames[0][1], "pending")
+        self.assertEqual((p.delivery, p.seal), ("confirmed", "closed"))
+
+    async def test_final_arriving_during_preview_does_not_seal_the_old_frame(self):
+        self.emit("snapshot", "首段")
+        await self.sync()
+        p = self.emit("snapshot", "完整相同正文", seq=2)
+        entered, release = asyncio.Event(), asyncio.Event()
+        self.fake.update_barrier = entered, release
+        # Make this a full frame write so the transport barrier observes it.
+        self.emit("status", "waiting", seq=3)
+        writer = asyncio.create_task(self.sync())
+        await asyncio.wait_for(entered.wait(), 2)
+        self.emit("final", "完整相同正文", seq=4)
+        release.set()
+        await writer
+        self.assertEqual(p.seal, "open")
+        await self.sync()
+        self.assertEqual(p.seal, "closed")
+        self.assertIn("答复完成", str(self.fake.cards[p.card_id]["card"]))
 
     async def test_repeated_final_and_restart_do_not_republish(self):
         self.emit("final", "终稿")
@@ -307,7 +386,8 @@ class CoreTests(unittest.IsolatedAsyncioTestCase):
         self.emit("final", "正文", seq=2)
         await self.sync()
         card = next(iter(self.fake.cards.values()))["card"]
-        self.assertIn("答复完成", card["body"]["elements"][0]["content"])
+        status = next(element for element in card["body"]["elements"] if element.get("element_id") == "status")
+        self.assertIn("答复完成", status["columns"][1]["elements"][0]["content"])
 
     async def test_unchanged_snapshot_causes_no_extra_write(self):
         self.emit("snapshot", "正文")
@@ -405,6 +485,23 @@ class RenderingTests(unittest.TestCase):
     def phase(self):
         return Phase(Identity(Route("t", "b", "p", "c"), "turn"))
 
+    def test_chunks_preserve_paragraphs_fences_tables_crlf_and_unbroken_text(self):
+        fence = "~~~~python\r\nprint('甲')\r\n\r\nprint('乙')\r\n~~~~\r\n"
+        table = "| 项目 | 数 |\n| --- | --- |\n| 甲 | 1 |\n"
+        text = "首段" * 29 + "\r\n\r\n" + fence + table + "尾段" * 50 + "😀END"
+        parts = chunks(text, 64)
+        self.assertEqual("".join(parts), text)
+        self.assertEqual(parts[0], "首段" * 29 + "\r\n\r\n")
+        self.assertTrue(all(0 < len(part) <= 64 for part in parts))
+        self.assertTrue(any(fence in part for part in parts))
+        self.assertTrue(any(table in part for part in parts))
+        for size in (1, 2, 9, 17, 43, 65):
+            parts = chunks(text, size)
+            self.assertEqual("".join(parts), text)
+            self.assertTrue(all(0 < len(part) <= size for part in parts))
+            if size > 1:
+                self.assertTrue(all(not (a.endswith("\r") and b.startswith("\n")) for a, b in zip(parts, parts[1:])))
+
     def test_code_table_chinese_and_whitespace_are_preserved(self):
         p = self.phase()
         p.body = "# 标题\n\n| 项目 | 数值 |\n| --- | --- |\n| 甲 | 1 |\n\n```python\nprint('ok')\n```\n "
@@ -418,8 +515,16 @@ class RenderingTests(unittest.TestCase):
         self.assertEqual(p.tool_count, 100)
         self.assertLess(len(json.dumps(render(p)).encode()), 24000)
         panel = next(e for e in render(p)["body"]["elements"] if e.get("element_id") == "metrics")
-        shown = [e["content"] for g in panel["elements"] if g["tag"] == "collapsible_panel"
-                 for e in g["elements"] if "✓" in e["content"]]
+        def markdown_nodes(node):
+            if isinstance(node, dict):
+                if node.get("tag") == "markdown":
+                    yield node.get("content", "")
+                for value in node.values():
+                    yield from markdown_nodes(value)
+            elif isinstance(node, list):
+                for value in node:
+                    yield from markdown_nodes(value)
+        shown = [text for text in markdown_nodes(panel["elements"]) if "✓" in text]
         self.assertEqual(len(shown), 12)
         self.assertIn("工具 99", shown[-1])
 

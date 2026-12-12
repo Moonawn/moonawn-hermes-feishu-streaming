@@ -6,6 +6,17 @@ import re
 from urllib.parse import urlsplit
 
 
+_LOCAL_PATH = re.compile(
+    r"(?:file://)?/(?:Users|home|opt|tmp|var|mnt|etc|workspace|work|private|root|acceptance-home)"
+    r"(?:/[^\s，。；`\x22\x27<>]*|(?=$|[\s，。；、：,;:!?）)\]\x22\x27`<>]))"
+    r"|(?:[A-Za-z]:[\\/]|~/)[^\s，。；`\x22\x27<>]*"
+)
+
+
+def redact_paths(value):
+    return _LOCAL_PATH.sub("[内部路径]", value)
+
+
 def safe_detail(value, limit=240):
     text = str(value or "")
     try:
@@ -22,7 +33,7 @@ def safe_detail(value, limit=240):
         except ValueError:
             return "[链接已隐藏]"
     text = re.sub(r"https?://[^\s<>]+", url, text)
-    text = re.sub(r"(?:file://)?(?:/(?:Users|home|opt|tmp|var|mnt|etc|workspace|work|private|root|acceptance-home)/|[A-Za-z]:[\\/]|~/)[^\s，。；]*", "[内部路径]", text)
+    text = redact_paths(text)
     text = re.sub(r"\b(?:ou_|oc_|om_|cli_)[A-Za-z0-9]+\b", "[内部标识]", text)
     # Preserve operators and punctuation from the native preview. Markdown
     # escaping belongs to render.literal; deleting '*' silently changes 37*37
@@ -50,7 +61,17 @@ def native_preview(tool_name, args):
                 display_args = dict(args, command=first.split("<<", 1)[0].rstrip())
                 omitted = True
         preview = prepare_tool_preview(tool_name, display_args, fallback="", max_len=0)
-        return safe_detail(preview.text, 180) + (" · 多行内容已省略" if omitted else "")
+        if omitted:
+            # The first line of python -c "... can end inside a quote. A
+            # complete, truthful invocation category is more useful than a
+            # fragment. Never inspect code to guess its intent or disclose it.
+            first = command.lstrip().splitlines()[0]
+            executable = re.match(r"(?:[^\s]*/)?(python(?:\d+(?:\.\d+)*)?|node|ruby|perl|bash|sh|zsh)(?=\s|$)", first)
+            names = {'python': 'Python 脚本', 'node': 'JavaScript 脚本', 'ruby': 'Ruby 脚本',
+                     'perl': 'Perl 脚本', 'bash': 'Shell 脚本', 'sh': 'Shell 脚本', 'zsh': 'Shell 脚本'}
+            name = re.sub(r'\d[\d.]*$', '', executable.group(1)) if executable else ''
+            return names.get(name, '多行命令') + ' · 多行内容已省略'
+        return safe_detail(preview.text, 180)
     except Exception:
         # Older hosts may lack the display helper; never substitute raw JSON.
         return ""

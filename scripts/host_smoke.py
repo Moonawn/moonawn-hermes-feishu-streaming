@@ -8,7 +8,7 @@ from pathlib import Path
 import socket
 import tempfile
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
 import zipfile
 import sys
 import faulthandler
@@ -32,7 +32,8 @@ async def check():
         wheel = ROOT / ".reference-cache/wheels/lark_oapi-1.7.5-py3-none-any.whl"
         # Both pinned wheels are pure Python. Zip import avoids extracting tens
         # of thousands of SDK modules to a temporary filesystem under load.
-        for dependency in (ROOT / ".reference-cache/wheels").glob("*.whl"):
+        installed_sdk = "--installed-sdk" in sys.argv[2:]
+        for dependency in (() if installed_sdk else (ROOT / ".reference-cache/wheels").glob("*.whl")):
             local_wheel = folder / dependency.name
             local_wheel.write_bytes(dependency.read_bytes())
             sys.path.insert(0, str(local_wheel))
@@ -47,6 +48,7 @@ async def check():
         from gateway import stream_consumer
         original_consumer = stream_consumer.GatewayStreamConsumer
         original_inner = GatewayTurnMixin._run_agent_inner
+        original_progress = GatewayTurnMixin._run_agent_notify_long_running
         original_wire = TurnRunner._wire_turn_agent_callbacks
         original_sessions = GatewaySessionCommandsMixin._handle_sessions_command
         original_busy = GatewayBusySessionMixin._dispatch_busy_slash_command
@@ -144,6 +146,34 @@ async def check():
         finally:
             release.set()
             await asyncio.gather(blocked, stopping)
+        # Exercise actual native reaction bookkeeping with a delayed SDK ACK.
+        # Admission and final hooks return while cleanup stays ordered.
+        from collections import OrderedDict
+        from gateway.platforms.base import ProcessingOutcome
+        reaction_adapter = object.__new__(entry.adapter_factory)
+        reaction_adapter._moonawn = object()
+        reaction_adapter._reactions_enabled = lambda: True
+        reaction_adapter._pending_processing_reactions = OrderedDict()
+        reaction_started, reaction_release = asyncio.Event(), asyncio.Event()
+        removed = []
+        async def delayed_reaction(message, emoji):
+            reaction_started.set()
+            await reaction_release.wait()
+            return 'synthetic-reaction'
+        async def removed_reaction(message, reaction):
+            removed.append((message, reaction))
+            return True
+        reaction_adapter._add_reaction = delayed_reaction
+        reaction_adapter._remove_reaction = removed_reaction
+        reaction_event = SimpleNamespace(message_id='synthetic-inbound')
+        await asyncio.wait_for(reaction_adapter.on_processing_start(reaction_event), .5)
+        await reaction_started.wait()
+        await asyncio.wait_for(reaction_adapter.on_processing_complete(reaction_event, ProcessingOutcome.SUCCESS), .5)
+        assert not removed
+        reaction_release.set()
+        await reaction_adapter._moonawn_reactions.close()
+        assert removed == [('synthetic-inbound', 'synthetic-reaction')]
+        assert not reaction_adapter._pending_processing_reactions
         runtime_mod = importlib.import_module(package + "runtime")
         engine_mod = importlib.import_module(package + "engine")
         fake_mod = importlib.import_module(package + "fake_lark")
@@ -217,6 +247,32 @@ async def check():
                           "context": {"open_chat_id": "synthetic-chat", "open_message_id": "synthetic-card"}}})
             controls = controls_mod.ControlService(adapter, own_store, None)
             assert controls.validate(callback)[0] == "synthetic"
+            # Run the actual pinned heartbeat loop with a visible managed card.
+            # Its localized/generic text must never be the classification key.
+            progress_adapter = object.__new__(entry.adapter_factory)
+            progress_adapter._moonawn = runtime
+            progress_scope = runtime_mod.Scope(scope.route, 'progress-session', 'progress-inbound')
+            progress_dispatch = plugin.Dispatch(progress_adapter, progress_scope, source=source)
+            progress_token = plugin._dispatch.set(progress_dispatch)
+            try:
+                progress_consumer = plugin.ManagedConsumer(progress_adapter, source.chat_id)
+                progress_consumer.session.phase.message_id = 'synthetic-visible-card'
+                progress_ctx = SimpleNamespace(source=source, session_key='progress-session',
+                    agent_holder=[agent], _status_thread_metadata={'thread_id': 'topic-a'},
+                    stream_consumer_holder=[progress_consumer], _cleanup_progress=False)
+                checks = iter([True, True, False])
+                progress_host = SimpleNamespace(_delivery_adapter_for=lambda source: progress_adapter,
+                    _should_emit_long_running_notification=lambda *a: next(checks),
+                    _agent_activity_summary=lambda agent: None)
+                display = SimpleNamespace(_display_surface_mode=lambda *a, **k: 'generic',
+                    resolve_display_setting=lambda *a: True, user_config={}, platform_key='feishu',
+                    _generic_status_phrase=lambda kind: 'localized status')
+                native_send = AsyncMock(return_value=SimpleNamespace(success=True, message_id='unexpected'))
+                with patch('gateway.run._float_env', return_value=.001), patch.object(FeishuAdapter, 'send', native_send):
+                    await GatewayTurnMixin._run_agent_notify_long_running(progress_host, display, progress_ctx, [None])
+                native_send.assert_not_awaited()
+            finally:
+                plugin._dispatch.reset(progress_token)
             consumer.restore_callbacks()
             await runtime.close()
         finally:
@@ -225,11 +281,12 @@ async def check():
         manager.unload("moonawn-feishu")
         assert stream_consumer.GatewayStreamConsumer is original_consumer
         assert GatewayTurnMixin._run_agent_inner is original_inner
+        assert GatewayTurnMixin._run_agent_notify_long_running is original_progress
         assert TurnRunner._wire_turn_agent_callbacks is original_wire
         assert GatewaySessionCommandsMixin._handle_sessions_command is original_sessions
         assert GatewayBusySessionMixin._dispatch_busy_slash_command is original_busy
-        return {"passed": True, "hermes": "0.22.1", "python": sys.version.split()[0],
-                "sdk": importlib.metadata.version("lark-oapi"), "sdk_wheel_sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
+        return {"passed": True, "hermes": doctor.source_version(Path("/opt/hermes")), "python": sys.version.split()[0],
+                "sdk": importlib.metadata.version("lark-oapi"), "sdk_wheel_sha256": None if installed_sdk else hashlib.sha256(wheel.read_bytes()).hexdigest(),
                 "release_sha256": hashlib.sha256(archive_bytes).hexdigest(),
                 "checks": ["real directory plugin manager load/unload", "native Feishu adapter inheritance",
                            "native media and approval methods preserved", "current lifecycle signatures",
@@ -238,6 +295,7 @@ async def check():
                            "native command table resolves session wrapper; real SDK callback owner validation",
                            "actual native busy slash admission preserves ACL before scoped panel dispatch",
                            "actual native Feishu thread session keys are distinct", "all delivery and feature hooks restored on unload"],
+                "native_heartbeat_routed_to_visible_card": True,
                 "doctor": diagnosis, "stop_admission_with_native_guard": True,
                 "network": "none", "gateway_started": False, "live_integration_verified": False}
 

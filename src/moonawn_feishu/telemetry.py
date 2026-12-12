@@ -174,6 +174,14 @@ class TurnTelemetry:
                     step["tools_done"] += 1
             self.waiting = False
 
+    def refresh_state(self):
+        """Cheap event facts; no history/database reads on the consumer poll."""
+        with self.lock:
+            state = (self.iteration, len(self.tool_ids), len(self.completed), self.waiting, self.display_model)
+            counters = tuple(int(getattr(self.agent, name, 0) or 0) for name in COUNTERS.values())
+            usage = (counters, id(getattr(self.agent, '_last_turn_usage', None)))
+            return state, usage
+
     def snapshot(self):
         with self.lock:
             if self._frozen is not None:
@@ -185,7 +193,19 @@ class TurnTelemetry:
             # quantities, never an estimate of tokens still being generated.
             marker = getattr(self.agent, "_last_turn_usage", None)
             self.observed_usage |= bool(isinstance(marker, dict) and marker is not self.latest_usage)
-            usage = ({k: counts[k] for k in COUNTERS if k != "api_calls"} if self.observed_usage else None)
+            usage = ({k: counts[k] for k in COUNTERS if k != "api_calls" and
+                      (k in {"input", "output"} or type(getattr(self.agent, COUNTERS[k], None)) is int)}
+                     if self.observed_usage else None)
+            # Latest provider request != the sum of all requests in this turn.
+            # Read existing native facts only; no token estimation or DB access.
+            request_input = marker.get('prompt_tokens') if self.observed_usage and isinstance(marker, dict) else None
+            limit = getattr(getattr(self.agent, 'context_compressor', None), 'context_length', None)
+            context = ({'input': request_input, 'limit': limit}
+                       if isinstance(request_input, int) and request_input >= 0 and
+                       isinstance(limit, int) and limit > 0 else None)
+            config = getattr(self.agent, 'reasoning_config', None)
+            effort = config.get('effort') if isinstance(config, dict) else None
+            effort = effort if effort in {'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'} else None
             eta = {"state": "waiting"} if self.waiting else {"state": "cold", "samples": 0}
             if self.history and not self.waiting:
                 eta = self.history.estimate(self.model, self.tool_ids, elapsed, shape=self.shape())
@@ -200,9 +220,10 @@ class TurnTelemetry:
                          "ended": s["end"] is not None} for s in self.steps]
             return {"elapsed": int(elapsed), "iteration": self.iteration,
                     "model": self.display_model, "output_rate": rate, "rate_basis": "turn_elapsed",
-                    "api_calls": counts.get("api_calls", 0), "usage": usage,
+                    "api_calls": counts.get("api_calls") if getattr(self.agent, "session_api_calls", None) is not None else None, "usage": usage,
                     "tools_started": len(self.tool_ids), "tools_done": len(self.completed),
-                    "waiting": self.waiting, "eta": eta, "timeline": timeline}
+                    "waiting": self.waiting, "eta": eta, "timeline": timeline,
+                    "request_context": context, "reasoning_effort": effort}
 
     def finish(self, *, success=False):
         with self.lock:
@@ -240,18 +261,44 @@ def safe_model_name(value):
     return value
 
 
-def metric_lines(metrics):
+def output_speed(metrics):
+    rate = metrics.get("output_rate") if metrics.get("usage") is not None and metrics.get("rate_basis") == "turn_elapsed" else None
+    return f"{rate:,.1f} tok/s" if rate is not None else None
+
+
+def metric_lines(metrics, *, compact=False, minimal=False):
     metrics = metrics or {}
     finished = metrics.get("eta", {}).get("state") == "finished"
     missing = "未回报" if finished else "等待回报"
-    model = safe_model_name(metrics.get("model")) or f"模型{missing}"
     usage = metrics.get("usage")
     elapsed = duration(metrics["elapsed"]) if "elapsed" in metrics else "—"
-    rate = metrics.get("output_rate") if usage is not None and metrics.get("rate_basis") == "turn_elapsed" else None
-    speed = f"{rate:,.1f}" if rate is not None else "—"
-    total = f"{usage['input'] + usage['output']:,}" if usage is not None else missing
-    loop = str(metrics['iteration']) if metrics.get("iteration") else "待启动"
-    return [f"已耗时 {elapsed} · {model} · Token {total} · 输出均速 {speed} tok/s"]
+    if compact and "elapsed" in metrics:
+        seconds = max(0, int(metrics["elapsed"]))
+        elapsed = (f"{seconds}s" if seconds < 60 else f"{seconds // 60}m{seconds % 60:02d}s" if seconds < 3600
+                   else f"{seconds // 3600}h{seconds % 3600 // 60:02d}m")
+    total = "—" if compact else missing
+    if isinstance(usage, dict) and all(type(usage.get(k)) is int and usage[k] >= 0 for k in ("input", "output")):
+        total = f"{usage['input'] + usage['output']:,}"
+    if minimal:
+        lead = elapsed if compact else f"已耗时 {elapsed}"
+        return [f"{lead} · Token {total}"]
+    model = safe_model_name(metrics.get("model")) or ("模型 —" if compact else f"模型{missing}")
+    hit = cache_hit(usage)
+    cache = f"缓存命中 {hit}" if hit is not None else "缓存 —"
+    speed = output_speed(metrics) or "— tok/s"
+    if compact:
+        return [f"{elapsed} · {model}\nToken {total} · {cache} · 均速 {speed}"]
+    return [f"已耗时 {elapsed} · {model} · Token {total} · {cache} · 输出均速 {speed}"]
+
+
+def cache_hit(usage):
+    """Turn-weighted cache reads / prompt total, which already includes cache."""
+    if not isinstance(usage, dict):
+        return None
+    prompt, read = usage.get('input'), usage.get('cache_read')
+    if type(prompt) is not int or type(read) is not int or prompt <= 0 or not 0 <= read <= prompt:
+        return None
+    return f'{read / prompt:.2%}'
 
 
 def metric_details(metrics):
@@ -260,11 +307,18 @@ def metric_details(metrics):
         return []
     loop = str(metrics['iteration']) if metrics.get("iteration") else "待启动"
     lines = [f"Agent loop {loop} · API {metrics.get('api_calls', 0)} · 工具 {metrics.get('tools_done', 0)}/{metrics.get('tools_started', 0)}"]
+    model = safe_model_name(metrics.get("model"))
+    if model:
+        lines.append("模型 " + model)
     usage = metrics.get("usage")
-    if usage is not None:
-        lines.append(f"Token 输入 {usage['input']:,} / 输出 {usage['output']:,}")
+    if isinstance(usage, dict):
+        counts = {key: value for key, value in usage.items() if type(value) is int and value >= 0}
+        if {"input", "output"} <= counts.keys():
+            lines.append(f"Token 输入 {counts['input']:,}（含缓存） / 输出 {counts['output']:,}")
+        hit = cache_hit(usage)
+        lines.append(f"缓存命中 {hit} · 缓存读取 ÷ 本轮累计输入" if hit is not None else "缓存命中未提供有效口径")
         fields = [("缓存读取", "cache_read"), ("缓存写入", "cache_write"), ("推理", "reasoning")]
-        parts = [f"{label} {usage[key]:,}" for label, key in fields if usage.get(key)]
+        parts = [f"{label} {counts[key]:,}" for label, key in fields if key in counts]
         if parts:
             lines.append("其中 " + " · ".join(parts) + "（不重复相加）")
     else:
@@ -284,7 +338,8 @@ def metric_details(metrics):
         lines.append(f"预计剩余 · 积累中 {eta.get('samples', 0)}/{eta.get('minimum', MIN_SAMPLES)} 次可比任务 · 暂不估算")
     elif "samples" in eta:
         lines.append(f"耗时参考已积累 {eta['samples']} 次" + (" · 本次已记入" if eta.get("recorded") else " · 本次等待确认，未计入" if eta.get("excluded_wait") else ""))
-    lines.append("输出均速包含思考和工具等待时间")
+    lines.append("本轮耗时计至执行结束；不含入站排队与投递确认")
+    lines.append("输出均速包含思考和工具等待时间，不等于模型解码速率")
     return lines
 
 

@@ -62,6 +62,81 @@ class NativeConsumer:
 
 
 class PluginTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_question_reuses_card_and_old_cleanup_cannot_clear_new_question(self):
+        consumer = ManagedConsumer(self.adapter, "chat")
+        consumer.session.runtime.engine.masthead_key = "static-frame"
+        consumer.session.runtime.engine.galaxy_key = "moving-frame"
+        one, two = object(), object()
+        result = await consumer.show_question(one, "选茶还是咖啡？")
+        self.assertTrue(result.success)
+        phase = consumer.session.phase
+        card = self.fake.cards[phase.card_id]["card"]
+        self.assertIn("static-frame", str(card))
+        self.assertNotIn("moving-frame", str(card))
+        self.assertEqual(phase.body, "")
+        result2 = await consumer.show_question(two, "要几杯？")
+        consumer.clear_question(one)
+        self.assertEqual(phase.clarify_prompt, "要几杯？")
+        consumer.clear_question(two)
+        self.assertEqual(phase.clarify_prompt, "")
+        self.assertTrue(await consumer.finalize_from_host("两杯咖啡。"))
+        self.assertEqual(result.message_id, result2.message_id)
+        self.assertEqual(self.fake.counts["create"], 1)
+        self.assertEqual(phase.seal, "closed")
+        self.assertNotIn("clarify_prompt", str(self.fake.cards[phase.card_id]["card"]))
+
+    async def test_same_batch_commentary_after_answer_keeps_latest_progress(self):
+        consumer = ManagedConsumer(self.adapter, 'chat')
+        # Real producers can emit several callbacks inside one refresh window.
+        consumer.on_delta('已有正文')
+        consumer.on_commentary('正在核对下一份资料')
+        consumer._drain_mailbox()
+        consumer.update_metrics()
+        self.assertEqual(consumer.session.phase.body, '已有正文')
+        self.assertEqual(consumer.session.phase.metrics.get('progress'), '正在核对下一份资料')
+
+    async def test_same_batch_answer_after_commentary_clears_stale_progress(self):
+        consumer = ManagedConsumer(self.adapter, 'chat')
+        consumer.on_commentary('正在核对下一份资料')
+        consumer.on_delta('已经核对完成的正文')
+        consumer._drain_mailbox()
+        consumer.update_metrics()
+        self.assertEqual(consumer.session.phase.body, '已经核对完成的正文')
+        self.assertNotIn('progress', consumer.session.phase.metrics)
+
+    async def test_public_commentary_never_replaces_answer_or_final(self):
+        consumer=ManagedConsumer(self.adapter,'chat')
+        consumer.on_delta('答案前半段')
+        consumer._drain_mailbox()
+        consumer.on_commentary('正在检查数字 token=example-secret')
+        consumer._drain_mailbox();consumer.update_metrics()
+        self.assertEqual(consumer.session.phase.body,'答案前半段')
+        self.assertIn('正在检查数字',consumer.session.phase.metrics['progress'])
+        self.assertNotIn('example-secret',consumer.session.phase.metrics['progress'])
+        consumer.on_delta('后半段')
+        consumer._drain_mailbox();consumer.update_metrics()
+        self.assertEqual(consumer.session.phase.body,'答案前半段后半段')
+        self.assertNotIn('progress',consumer.session.phase.metrics)
+        consumer.on_commentary('稍后发送结果')
+        consumer._drain_mailbox();consumer.update_metrics()
+        await consumer.finalize_from_host('完整终稿')
+        self.assertEqual(consumer.session.phase.body,'完整终稿')
+        self.assertNotIn('progress',consumer.session.phase.metrics)
+
+    async def test_commentary_only_and_silent_sentinels(self):
+        consumer=ManagedConsumer(self.adapter,'chat')
+        for text in ('NO_REPLY','[SILENT]','NO_',''):
+            consumer.on_commentary(text)
+            consumer._drain_mailbox();consumer.update_metrics()
+        self.assertFalse(consumer.session.phase.metrics)
+        self.assertFalse(self.fake.cards)
+        consumer.on_commentary('正在核对资料')
+        consumer._drain_mailbox();consumer.update_metrics()
+        await consumer.session.queue.drain()
+        self.assertTrue(self.fake.cards)
+        self.assertEqual(consumer.session.phase.body,'')
+        self.assertEqual(consumer.session.phase.metrics['progress'],'正在核对资料')
+
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.tmp.name) / "delivery.db")

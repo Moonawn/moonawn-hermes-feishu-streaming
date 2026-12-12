@@ -7,10 +7,12 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-DOCS = {'architecture.md', 'installation.md', 'acceptance.md', 'session-experience.md',
+DOCS = {'architecture.md', 'installation.md', 'acceptance.md', 'session-experience.md', 'interaction-design.md',
+        'quality-review.md', 'regression-suite.md',
         'feishu-api-contract.md', 'release-readme.md', 'THIRD_PARTY_NOTICES.md',
         'source-lock.json', 'host-contract.json', 'feature-host-contract.json'}
 SCRIPTS = {'build_release.py', 'build_preview.py', 'verify.py', 'verify_container.py',
+           'verify_regressions.py',
            'doctor.py',
            'verify_host.py', 'host_smoke.py', 'verify_preview.cjs', 'fetch_references.py',
            'generate_activity_asset.py', 'check_public_tree.py'}
@@ -22,6 +24,22 @@ ASSET_SHA256 = {'assets/agentloop.png': '1acc745d49d01473fae77133958940d8d6542b9
  'assets/sessions.png': '8ba1c8d46b84ae42873dd7d1c4ba887d5555031d6f21faf43b5bc22aa457667d',
  'assets/streaming.png': 'faf8fc8ba97d79e96677f8bdbcf931260ddbc9f6c68e4e5280bec62ea40a5021'}
 ASSET_SHA256.update({'assets/feishu-web.png': 'c5c3164004721b40344a4e91c492df6ea7ecbfed81a687837d8e2f15f6fcf78e', 'assets/feishu-web-demo.gif': '5d62a4ab210a0abdf886ddb42c26a1dfd2a2563c37e276b21cc3cf57502e2da1'})
+ASSET_SHA256.update({
+    'src/moonawn_feishu/art/horizon.gif': '5cf9a88739c01fcff8973af6caae44737ef1ec1404a5156f4199cc9b0f43c7b7',
+    'src/moonawn_feishu/art/horizon.png': 'eadf3755f0fbd7bb4442ae341db95d098241c5ba2d5c9940c075e361c3cd0a3a',
+    'src/moonawn_feishu/art/lunar.gif': 'a217b2267e1ae491d188973ecb199f281196f2cd276ac4705e9ca48282eb59d6',
+    'src/moonawn_feishu/art/lunar.png': 'c5d5ae83ed5a35ab7306498ec08e466d96a5eea8ffa8e52610983dae50d0f968',
+    'src/moonawn_feishu/art/orrery.gif': '5b0bae5ba37f9909ab130a694e64ca36add1c07547c1886f11a4b9c63d4ed8a8',
+    'src/moonawn_feishu/art/orrery.png': '87d32dccecccf2b0aad13015ef8074ca71c831e72f7f44b8e3580399662d5061',
+    'src/moonawn_feishu/art/aurora.gif': 'cc33e0fb38f4689ba5b623af28e10d9f8d68ffe8f16dc997e603a78ccdff117b',
+    'src/moonawn_feishu/art/aurora.png': 'e9d1fe8f532e00d89f17e6ed3bb99251339fbd358ea1e3085f2acc7a2d9d89c1',
+    'src/moonawn_feishu/art/atlas.gif': '8a2bafacef30e9b2a5a22a8110b63020ca7ad6fd30c3753d41a1453af9d8f699',
+    'src/moonawn_feishu/art/atlas.png': 'decc98963545dbf6af5f7d5be1ec40ec2a00bd954fb000b3524633fc8a2e9250',
+    'src/moonawn_feishu/art/eclipse.gif': '258a048f164493177ac423b3da38381c9e42e0add57b4a2c5283bb475c313c73',
+    'src/moonawn_feishu/art/eclipse.png': '14f4d521dcca40f4337f076eececc8f916fafa8092cb3985bc9a0da925c16951',
+    'src/moonawn_feishu/art/galaxy.gif': 'e39f3a00bdebfef681208114a487f88b2b6cb6dd9163c7f88765fb186a04ee1b',
+    'src/moonawn_feishu/art/galaxy.png': 'b0d38e16ceeb7fd8dd0a92d0eff809238984befc9840adab91bd2fe0f07ebde6',
+})
 PATTERNS = {
     'live_feishu_id': r'\b(?:oc|ou|om|omt|cli)_x?[a-f0-9]{16,}\b',
     'personal_home': r'/(?:Users|home)/(?!private\b|example\b|demo\b|user\b)[A-Za-z0-9_.-]+',

@@ -15,14 +15,21 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Check published files
         run: python scripts/check_public_tree.py
-      - name: Offline tests and synthetic checks
-        run: python scripts/verify.py
+      - name: Incident regressions and synthetic checks
+        run: python scripts/verify_regressions.py
       - name: Build source-only plugin and preview
         run: |
           python scripts/build_release.py
           python scripts/build_preview.py
   hermes-host:
     runs-on: ubuntu-24.04-arm
+    strategy:
+      matrix:
+        include:
+          - version: '0.22.1'
+            digest: sha256:861c9756ed6c558530c73d5c27860343b00c0d5efd6997a1d8ec6416c8a2b485
+          - version: '0.23.5'
+            digest: sha256:bc79a80fc9cb97521f4380c5d5b2ad88e2469e50fc1d5027339bbb42cc206854
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -31,10 +38,10 @@ jobs:
           python-version: '3.12'
       - name: Prepare pinned host and SDK for isolated verification
         run: |
-          docker pull nousresearch/hermes-agent:v0.22.1@sha256:861c9756ed6c558530c73d5c27860343b00c0d5efd6997a1d8ec6416c8a2b485
+          docker pull nousresearch/hermes-agent:v${{ matrix.version }}@${{ matrix.digest }}
           python -m pip download --only-binary=:all: --no-deps lark-oapi==1.7.5 requests-toolbelt==1.0.0 -d .reference-cache/wheels
       - name: Verify real Hermes without network or account configuration
         run: |
           python scripts/build_release.py
-          python scripts/verify_container.py
-          python scripts/verify_host.py
+          if [ '${{ matrix.version }}' = '0.22.1' ]; then python scripts/verify_container.py; fi
+          python scripts/verify_host.py --hermes-version ${{ matrix.version }}

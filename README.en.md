@@ -16,7 +16,7 @@
 
 Keep the answer readable and expand execution details when needed. Model, tokens, elapsed time and average output rate share a compact footer. Resume a previous session or open another thread for a separate task.
 
-**Current version: `0.3.0rc9` prerelease. Compatibility target: Hermes 0.22.1.**
+**Published prerelease: `0.3.0rc9`. Compatibility target: Hermes 0.22.1.** The source is now a `0.3.0rc10.dev20` development preview with additional Hermes 0.23.5 support; see the [interaction design notes](docs/interaction-design.md) for Agentloop, sessions and configuration boundaries.
 
 ![Hermes Feishu: streamed answers and independent conversations](assets/cover.png)
 
@@ -68,7 +68,7 @@ A dedicated bot executed a task using fictional event data. This GIF combines th
 
 Download the [prerelease ZIP and SHA-256](https://github.com/Moonawn/moonawn-hermes-feishu-streaming/releases/tag/v0.3.0rc9), then follow [installation and rollback](docs/installation.md) for an isolated test instance.
 
-Requires **Python 3.11+, Unix and Hermes 0.22.1**. The Python plugin reuses the host's native Feishu SDK, authentication and permissions.
+Requires **Python 3.11+, Unix and Hermes 0.22.1 or 0.23.5**. The Python plugin reuses the host's native Feishu SDK, authentication and permissions.
 
 ```sh
 git clone https://github.com/Moonawn/moonawn-hermes-feishu-streaming.git
@@ -77,7 +77,7 @@ python3 scripts/verify.py
 python3 scripts/build_release.py
 ```
 
-This verifies the source and builds `dist/moonawn-feishu-0.3.0rc9.zip` with a SHA-256 manifest. It does not install the plugin or connect a bot.
+This verifies the source and builds `dist/moonawn-feishu-<source-version>.zip` with a SHA-256 manifest. It does not install the plugin or connect a bot.
 
 Use an isolated test instance first; follow [installation and rollback](docs/installation.md). One profile per process, with an in-process Python plugin. Do not let multiple streaming plugins own Feishu reply delivery at once. Detailed guides are currently in Chinese.
 
@@ -92,13 +92,15 @@ Remaining-time estimates learn from successful runs. At least five comparable sa
 <details>
 <summary><strong>Development checks and local preview</strong></summary>
 
-174 offline tests. CI covers Python 3.11–3.13 and the pinned Hermes 0.22.1 host, including plugin loading/unloading, native stop admission and SDK integration.
+The development source contains 188 offline tests and a catalog of 48 incident and product acceptance scenarios. CI is configured for Python 3.11–3.13 and the pinned Hermes 0.22.1 host, including plugin loading/unloading, native stop admission and SDK integration.
 
 ```sh
 python3 scripts/verify.py
 python3 scripts/build_preview.py
 # Open artifacts/preview.html in a browser
 ```
+
+Run `python3 scripts/verify_regressions.py` for per-incident results and explicit coverage gaps in `artifacts/regressions/`. See the [regression suite](docs/regression-suite.md) and [quality review](docs/quality-review.md).
 
 HTML is only an offline interaction demo. Playwright checks its layout; neither is part of the Python runtime. Optional host and browser checks are described in the [installation guide](docs/installation.md).
 

@@ -13,6 +13,24 @@ from moonawn_feishu.render import short_elapsed, tool_rows
 
 
 class DoctorTests(unittest.TestCase):
+    def test_validated_host_sdk_pairs_and_unknown_versions(self):
+        with tempfile.TemporaryDirectory() as folder, patch(
+            'moonawn_feishu.doctor.inspect_hermes', return_value={'checks': []}
+        ):
+            for version, sdk, host_status, sdk_status in (
+                ('0.22.1', '1.7.5', 'pass', 'pass'),
+                ('0.23.5', '1.7.5', 'pass', 'pass'),
+                ('0.23.5', '1.6.8', 'pass', 'pass'),
+                ('0.22.1', '1.6.8', 'pass', 'warn'),
+                ('0.23.6', '1.6.8', 'fail', 'warn'),
+            ):
+                with self.subTest(version=version, sdk=sdk), patch(
+                    'moonawn_feishu.doctor.source_version', return_value=version
+                ), patch('importlib.metadata.version', return_value=sdk):
+                    result = diagnose(Path(folder))
+                    statuses = {check['name']: check['status'] for check in result['checks']}
+                    self.assertEqual((statuses['hermes_version'], statuses['sdk']), (host_status, sdk_status))
+
     def test_untrusted_host_source_is_parsed_without_execution(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); (root / 'hermes_cli').mkdir()
@@ -55,11 +73,12 @@ class DoctorTests(unittest.TestCase):
     def test_unknown_timing_and_redundant_success_are_not_fabricated_details(self):
         self.assertEqual(short_elapsed(None), '耗时未记录')
         self.assertEqual(short_elapsed(float('nan')), '耗时未记录')
-        self.assertEqual(short_elapsed(.001), '<0.1s')
+        self.assertEqual(short_elapsed(.001), '1ms')
         tools = [{'label': 'read_file', 'state': 'done', 'elapsed': .002, 'outcome': '已完成'}]
         row = tool_rows(tools, True)[0]['content']
-        self.assertEqual(row.count('完成'), 1)
-        self.assertIn('&lt;0.1s', row)
+        self.assertEqual(row.count('✓'), 1)
+        self.assertNotIn('完成', row)
+        self.assertIn('2ms', row)
         tools[0]['outcome'] = '核对 3 份文件'
         self.assertIn('核对 3 份文件', tool_rows(tools, True)[0]['content'])
 
@@ -70,9 +89,9 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             path = Path(tmp) / 'health.json'
             monitor = Diagnostics(path, lambda: {'adapter_active': True}, interval=.001)
             for i in range(140): monitor.record('stop_dispatch', i / 1000)
-            monitor.start()
-            await asyncio.sleep(.005)
+            await monitor._write_async()
             self.assertTrue(json.loads(path.read_text())['running'])
+            monitor.start()
             await monitor.close()
             snapshot = json.loads(path.read_text())
             self.assertFalse(snapshot['running'])

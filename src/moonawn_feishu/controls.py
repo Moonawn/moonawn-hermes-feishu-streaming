@@ -9,45 +9,83 @@ import json
 import re
 import time
 
-from .model import Conflict, Route, digest
-from .render import safe_tool_label
-from .transport import Rejected, Unavailable, UnknownOutcome, RateLimited
+from .headers import STYLE_LABELS, column
+from .model import Conflict, FOOTER_COMPACT, FOOTER_DEFAULT, Route, digest
+from .render import safe_tool_label, disclosure, literal, md
+from .transport import Ref, Rejected, Unavailable, UnknownOutcome, RateLimited
+
+
+FOOTER_LABELS = {FOOTER_DEFAULT: "完整", FOOTER_COMPACT: "精简"}
 
 
 def button(label, nonce, *, disabled=False, primary=False, disabled_tip="当前会话执行中，请等待结束或另开话题"):
     return {"tag": "button", "text": {"tag": "plain_text", "content": label[:100]},
-            "type": "primary" if primary else "default", "size": "medium", "width": "fill",
+            "type": "primary" if primary else "default", "size": "small", "width": "fill",
             "disabled": disabled, "disabled_tips": {"tag": "plain_text", "content": disabled_tip},
             "behaviors": [{"type": "callback", "value": {"moonawn_action": nonce}}]}
 
 
-def panel_card(rows, current, actions, *, busy=False, typing=True, notice=""):
-    """Pure schema 2.0 renderer, shared by the offline preview and live panel."""
-    elements = [{"tag": "markdown", "content": "**会话工作台**", "text_size": "normal_v2"},
-                {"tag": "markdown", "text_size": "notation", "content": notice or (
-                    "当前会话正在执行。可另开话题并行处理。" if busy else "选择历史会话继续，也可以开始新的话题。")},
-                button("另开独立话题", actions["topic"], primary=True),
-                button("新建当前会话", actions["new"], disabled=busy)]
-    for index, row in enumerate(rows):
-        selected = str(row.get("id")) == current
-        title = safe_tool_label(row.get("title") or f"未命名会话 {index + 1}")
-        elements.append(button(("当前 · " if selected else "继续 · ") + title,
-                               actions[f"switch:{index}"], disabled=busy or selected,
-                               disabled_tip="已经处于此会话" if selected else "当前会话执行中，请等待结束或另开话题"))
-    elements.extend([
-        button("刷新会话列表", actions["refresh"]),
-        button("打字机：开 · 点击关闭" if typing else "打字机：关 · 点击开启", actions["typing"]),
-        {"tag": "markdown", "text_size": "notation",
-         "content": "切换只影响本话题后续消息。新话题保持独立上下文；群聊中仍需按机器人规则 @。\n仅发起人可操作 · 按钮 15 分钟有效 · 动效设置从下次回答生效"}])
+def button_row(*buttons):
+    return {"tag": "column_set", "flex_mode": "none", "horizontal_spacing": "6px",
+            "columns": [column([item], 1) for item in buttons]}
+
+
+def panel_card(rows, current, actions, *, busy=False, typing=True, motion=True, notice="",
+               header_style="galaxy", footer=FOOTER_DEFAULT):
+    """Render the native session picker and keep display preferences behind one disclosure."""
+    current_row = next((row for row in rows if str(row.get("id")) == current), {})
+    title = literal(safe_tool_label(current_row.get("title") or "未命名会话"))
+    current_line = f"<font color='grey'>当前</font>  **{title}**"
+    if busy:
+        current_line += "  <text_tag color='blue'>执行中</text_tag>"
+    elements = [{"tag": "markdown", "element_id": "session_current", "text_size": "normal_v2",
+                 "content": current_line}]
+    if notice:
+        elements.append({**md(literal(notice)), "element_id": "session_notice"})
+    options = [{"text": {"tag": "plain_text", "content": safe_tool_label(row.get("title") or f"未命名会话 {i+1}")},
+                "value": actions[f"switch:{i}"]} for i, row in enumerate(rows) if str(row["id"]) != current]
+    if options:
+        elements.append({"tag": "select_static", "element_id": "session_history", "width": "fill",
+                         "placeholder": {"tag": "plain_text",
+                                         "content": "执行结束后可切换" if busy else f"切换会话 · {len(options)} 个可选"},
+                         "disabled": busy, "options": options,
+                         "behaviors": [{"type": "callback", "value": {"moonawn_action": "pick_session"}}]})
+    elements.append(button_row(button("另开话题", actions["topic"], primary=True),
+                               button("新建会话", actions["new"], disabled=busy),
+                               button("刷新", actions["refresh"])))
+    toggles = [button("打字机 · " + ("开" if typing else "关"), actions["typing"])]
+    if "motion" in actions:
+        toggles.append(button("状态动效 · " + ("开" if motion else "关"), actions["motion"]))
+    settings = [button_row(*toggles)]
+    if "footer:" + FOOTER_DEFAULT in actions:
+        settings.append(button_row(*(button("状态栏 · " + label, actions["footer:" + density], primary=density == footer)
+                                     for density, label in FOOTER_LABELS.items())))
+        settings.append(md("精简状态栏显示轮次、耗时和 Token。展开可查看模型、缓存和均速。"))
+    if "style:galaxy" in actions:
+        choices = [button(label, actions["style:" + slug], primary=slug == header_style)
+                   for slug, label in STYLE_LABELS.items() if slug != "galaxy"]
+        settings.extend(button_row(*choices[i:i+2]) for i in range(0, len(choices), 2))
+        settings.append(button("恢复原版星系", actions["style:galaxy"]))
+    settings.append(md("切换只影响本话题。显示偏好从下次答复生效。仅发起人可操作，面板 15 分钟有效。"))
+    settings.append(disclosure('统计口径', [md(
+        'Think 表示模型请求等待、思考与生成的可观测区间，不是纯思考计时，也不展示推理原文。\n'
+        'Token 总量 = 本轮输入 + 输出；输入包含缓存，输出包含推理，子项不重复相加。\n'
+        '缓存命中 = 本轮缓存读取 ÷ 本轮输入；缓存计数的 0 表示 Hermes 记录的零值。\n'
+        '最近请求输入与累计用量分开；上限来自原生配置，不代表实时上下文占用。\n'
+        '耗时计至执行结束，不含入站排队与投递确认；均速包含工具等待，不等于模型解码速率。\n'
+        '预计时间只在运行中有足够历史样本时显示。')], element_id='metrics_help'))
+    elements.append(disclosure("显示设置 · " + STYLE_LABELS.get(header_style, "原版星系"),
+                               settings, element_id="display_settings"))
     return {"schema": "2.0", "config": {"update_multi": True, "streaming_mode": False,
             "enable_forward": False, "summary": {"content": "Hermes 会话工作台"}},
-            "body": {"padding": "16px 16px 16px 16px", "vertical_spacing": "8px", "elements": elements}}
+            "body": {"padding": "10px 12px 8px 12px", "vertical_spacing": "4px", "elements": elements}}
 
 
 class ControlService:
     def __init__(self, adapter, store, transport, *, clock=time.time):
         self.adapter, self.store, self.transport, self.clock = adapter, store, transport, clock
         self.lock = asyncio.Lock()
+        self.style_lock = asyncio.Lock()
         self.closed = False
         self._showing = set()
 
@@ -62,11 +100,54 @@ class ControlService:
     def host(self):
         return getattr(self.adapter, "gateway_runner", None) or getattr(getattr(self.adapter, "_message_handler", None), "__self__", None)
 
-    def pref_key(self, source):
-        return "typing:" + digest("\0".join((self.adapter._moonawn_profile, str(source.chat_id), str(source.user_id))))
+    def pref_key(self, source, kind="typing"):
+        if kind not in {"typing", "motion"}:
+            raise ValueError("unknown display preference")
+        return kind + ":" + digest("\0".join((self.adapter._moonawn_profile, str(source.chat_id), str(source.user_id))))
 
     def typing(self, source):
         return (self.store.operation(self.pref_key(source)) or {}).get("enabled", True)
+
+    def motion(self, source):
+        return (self.store.operation(self.pref_key(source, "motion")) or {}).get("enabled", True)
+
+    def topic_pref_key(self, source, kind):
+        scope = (self.adapter._moonawn_profile, str(source.chat_id), str(source.user_id),
+                 str(getattr(source, "thread_id", "") or ""))
+        return kind + ":" + digest(json.dumps(scope))
+
+    def header(self, source):
+        return self.store.operation(self.topic_pref_key(source, "header")) or {}
+
+    def footer(self, source):
+        density = (self.store.operation(self.topic_pref_key(source, "footer")) or {}).get("density")
+        return FOOTER_COMPACT if density == FOOTER_COMPACT else FOOTER_DEFAULT
+
+    def display_snapshot(self, source):
+        header = self.header(source)
+        if self.footer(source) == FOOTER_COMPACT:
+            return {**header, "footer": FOOTER_COMPACT}
+        return header
+
+    async def set_header(self, source, choice, title=None):
+        from .activity_asset import prepare_theme
+        slug = next((s for s, label in STYLE_LABELS.items() if choice in (s, label)), None)
+        if slug is None:
+            return "可选卡头：" + "、".join(STYLE_LABELS.values())
+        if title is not None and (len(title) > 24 or not title.isprintable() or slug == "galaxy"):
+            return "六款新风格支持 1 至 24 字的单行标题。"
+        async with self.style_lock:
+            if slug == "galaxy":
+                header = {}
+            else:
+                png, gif = await prepare_theme(self.store, self.transport.wire, self.transport.binding, slug)
+                if not png or not gif:
+                    return "飞书暂未确认两份卡头素材，当前设置已保留。请稍后重试。"
+                old = self.header(source)
+                header = {"style": slug, "png": png, "gif": gif,
+                          "title": old.get("title", "") if title is None else "" if title == "-" else title}
+            self.store.save_operation(self.topic_pref_key(source, "header"), header)
+        return "已选「" + STYLE_LABELS[slug] + "」，从本话题下一条答复生效。"
 
     async def normalized(self, source):
         return await asyncio.to_thread(self.host._normalize_source_for_session_key, source)
@@ -132,7 +213,7 @@ class ControlService:
             done.set_result(None)
             self._showing.discard(done)
 
-    async def _show(self, source, anchor, *, notice=""):
+    async def _show(self, source, anchor, *, notice="", replace_page=None):
         source = await self.normalized(source)
         if not source.user_id or not anchor:
             raise Conflict("session panel requires explicit actor and anchor")
@@ -142,30 +223,57 @@ class ControlService:
                  "profile": self.adapter._moonawn_profile, "message_id": "", "expires_at": self.clock() + 900}
         records = {"panel:" + panel: state}
         actions = {}
-        values = [(name, "") for name in ("new", "topic", "refresh", "typing")]
-        values += [(f"switch:{i}", str(row["id"])) for i, row in enumerate(rows)]
+        values = [(name, "") for name in ("new", "topic", "refresh", "typing", "motion")]
+        values += [("footer:" + density, density) for density in FOOTER_LABELS]
+        values += [("style:" + slug, slug) for slug in STYLE_LABELS]
+        values += [(f"switch:{i}", str(row["id"])) for i, row in enumerate(rows) if str(row["id"]) != current]
         for name, target in values:
             nonce = secrets.token_urlsafe(24)
             actions[name] = nonce
             records["control:" + nonce] = {"panel": panel, "action": name.split(":")[0],
                 "target": target, "state": "ready", "expires_at": state["expires_at"]}
+        card = panel_card(rows, current, actions, busy=self.busy(source), typing=self.typing(source),
+                          motion=self.motion(source), notice=notice, header_style=self.header(source).get("style", "galaxy"),
+                          footer=self.footer(source))
+        route = self.route(source, anchor)
+        if replace_page is not None:
+            previous_id, previous = replace_page
+            ref = Ref(previous["card_id"], previous["message_id"])
+            sequence = previous.get("sequence", 0) + 1
+            # Publish the new nonces before PUT. If its ACK is lost they still
+            # work on the updated card; old callbacks cannot act on a newer view.
+            state.update(card_id=ref.card_id, message_id=ref.message_id, sequence=sequence)
+            records["panel:" + previous_id] = dict(previous, superseded=True)
+            self.store.save_operations(records)
+            try:
+                await self.transport.update(route, ref, card, sequence)
+            except (Rejected, Unavailable, RateLimited):
+                self.store.save_operations({"panel:" + previous_id: dict(previous, sequence=sequence),
+                                            "panel:" + panel: dict(state, superseded=True)})
+                raise
+            return ref
         self.store.save_operations(records)
-        card = panel_card(rows, current, actions, busy=self.busy(source), typing=self.typing(source), notice=notice)
-        ref = await self.transport.create(self.route(source, anchor), card, "panel-send:" + panel)
-        state["message_id"] = ref.message_id
+        ref = await self.transport.create(route, card, "panel-send:" + panel)
+        state.update(message_id=ref.message_id, card_id=ref.card_id, sequence=0)
         self.store.save_operation("panel:" + panel, state)
         return ref
 
     def validate(self, data):
         event, header = getattr(data, "event", None), getattr(data, "header", None)
-        value = getattr(getattr(event, "action", None), "value", {})
+        action = getattr(event, "action", None)
+        value = getattr(action, "value", {})
         nonce = value.get("moonawn_action") if isinstance(value, dict) else None
+        picking = nonce == "pick_session"
+        if picking:
+            if getattr(action, "tag", None) != "select_static":
+                raise Conflict("invalid picker")
+            nonce = getattr(action, "option", None)
         if not isinstance(nonce, str) or len(nonce) > 100:
             raise Conflict("invalid control")
         op = self.store.operation("control:" + nonce)
         panel = self.store.operation("panel:" + op["panel"]) if op else None
         context, operator = getattr(event, "context", None), getattr(event, "operator", None)
-        if (not panel or panel["profile"] != self.adapter._moonawn_profile
+        if (not panel or (picking and op["action"] != "switch") or panel["profile"] != self.adapter._moonawn_profile
                 or not getattr(header, "event_id", None) or getattr(header, "app_id", None) != self.adapter._app_id
                 or not panel["message_id"] or getattr(context, "open_message_id", None) != panel["message_id"]
                 or getattr(context, "open_chat_id", None) != panel["source"]["chat_id"]
@@ -188,6 +296,8 @@ class ControlService:
                 nonce, op, panel = self.validate(data)
             except Conflict:
                 return  # never reflect somebody else's private panel to a caller
+            if panel.get("superseded"):
+                return
             if panel["expires_at"] <= self.clock():
                 await self.notice(panel, "会话面板已过期，请发送 /sessions 重新打开。", nonce + ":expired")
                 return
@@ -213,11 +323,25 @@ class ControlService:
                     root, thread, anchor = await self.transport.create_topic(self.route(source, panel["message_id"]), "独立会话", "topic:" + nonce)
                     target = replace(source, thread_id=thread, message_id=anchor)
                     await self.show(target, anchor, notice="独立话题已建立。在此话题继续发消息，原会话仍可执行。")
-                elif op["action"] == "typing":
-                    self.store.save_operation(self.pref_key(source), {"enabled": not self.typing(source)})
-                    await self.show(source, panel["message_id"], notice="打字机设置已保存，从下次回答生效。")
-                elif op["action"] == "refresh":
-                    await self.show(source, panel["message_id"])
+                elif op["action"] in {"typing", "motion", "style", "footer", "refresh"}:
+                    notice = ""
+                    if op["action"] == "style":
+                        notice = await self.set_header(source, op["target"])
+                    elif op["action"] == "footer":
+                        density = op["target"]
+                        if density not in FOOTER_LABELS:
+                            raise Conflict("unsupported footer density")
+                        self.store.save_operation(self.topic_pref_key(source, "footer"), {"density": density})
+                        notice = "状态栏已设为「" + FOOTER_LABELS[density] + "」，从本话题下一条答复生效。"
+                    elif op["action"] in {"typing", "motion"}:
+                        typing = op["action"] == "typing"
+                        enabled = not (self.typing(source) if typing else self.motion(source))
+                        self.store.save_operation(self.pref_key(source, op["action"]), {"enabled": enabled})
+                        notice = ("打字机" if typing else "状态动效") + ("已开启" if enabled else "已关闭")
+                    if panel.get("card_id"):
+                        await self._show(source, panel["anchor"], notice=notice, replace_page=(op["panel"], panel))
+                    else:
+                        await self.show(source, panel["message_id"], notice=notice)
                 else:
                     raise Conflict("unsupported control")
                 latest = self.store.operation("control:" + nonce)
@@ -325,6 +449,12 @@ def install_feature_hooks(turn_runner, session_class, busy_class=None):
                     return None
                 except (Conflict, Unavailable, Rejected, UnknownOutcome, RateLimited):
                     return "会话已切换，面板暂未刷新。可发送 /sessions 重新打开。"
+            if name == "_handle_sessions_command":
+                args = event.get_command_args().strip().split(maxsplit=2)
+                if args[:1] == ["style"] and event.allow_gateway_control:
+                    if len(args) < 2:
+                        return "用法：/sessions style 风格名 [卡头标题]。可选：" + "、".join(STYLE_LABELS.values())
+                    return await controls.set_header(event.source, args[1], args[2] if len(args) == 3 else None)
             if name == "_handle_sessions_command" and not event.get_command_args().strip():
                 try:
                     await controls.show(event.source, event.reply_anchor_override or event.message_id)

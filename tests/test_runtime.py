@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from moonawn_feishu.engine import Engine
 from moonawn_feishu.fake_lark import FakeLark
-from moonawn_feishu.model import Conflict, Route
+from moonawn_feishu.model import Conflict, Event, Route
 from moonawn_feishu.render import body_text, render, safe_tool_label
 from moonawn_feishu.runtime import CapacityExceeded, Mailbox, Runtime, Scope
 from moonawn_feishu.store import Store
@@ -32,6 +32,42 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.block.stop()
         self.store.close()
         self.tmp.cleanup()
+
+    async def test_recovery_slow_topic_does_not_block_other_topic_and_continuation(self):
+        other = replace(self.scope, route=replace(self.scope.route, thread="other", anchor="other-root"),
+                        session_key="other", inbound_message_id="other-message")
+        a, b = self.runtime.begin(self.scope), self.runtime.begin(other)
+        def freeze(session, text):
+            self.engine.accept(Event(session.identity, "final", 1, "final", text))
+        freeze(a, "A")
+        same_topic = self.runtime.begin(replace(self.scope, inbound_message_id="next-A",
+                                                route=replace(self.scope.route, anchor="other-A-anchor")))
+        freeze(same_topic, "同话题下一条")
+        freeze(b, "B")
+        followup = self.runtime.begin(other, continuation=True)
+        freeze(followup, "B 补充")
+        release, waiting, other_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        original_read = self.fake.read
+        async def slow_read(route, ref):
+            if route == self.scope.route:
+                waiting.set()
+                await release.wait()
+            if ref.card_id == followup.phase.card_id:
+                other_done.set()
+            return await original_read(route, ref)
+        with patch.object(self.fake, "read", slow_read):
+            recovery = asyncio.create_task(self.runtime.recover_once())
+            try:
+                await asyncio.wait_for(waiting.wait(), 1)
+                await asyncio.wait_for(other_done.wait(), 1)
+                self.assertEqual(a.phase.delivery, "pending")
+                self.assertFalse(same_topic.phase.create_attempted)
+                self.assertEqual([s.phase.seal for s in (b, followup)], ["closed", "closed"])
+            finally:
+                release.set()
+                await recovery
+        self.assertEqual(self.runtime.recovered, 4)
+        self.assertEqual([c["route"] for c in self.fake.cards.values()].count(other.route), 2)
 
     async def test_raw_inbound_distinguishes_same_topic_same_final(self):
         a = self.runtime.begin(self.scope)
@@ -98,6 +134,69 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         now[0] += 3
         await self.runtime.recover_once()
         self.assertTrue(self.engine.confirmed(reply.identity, "完整终稿"))
+
+    async def test_backoff_orders_same_topic_across_sweeps_and_allows_other_topic(self):
+        now = [10.0]
+        self.engine.clock = lambda: now[0]
+        first = self.runtime.begin(self.scope)
+        second = self.runtime.begin(replace(self.scope, inbound_message_id="next",
+                                            route=replace(self.scope.route, anchor="another-anchor")))
+        other = self.runtime.begin(replace(self.scope, inbound_message_id="parallel",
+                                           route=replace(self.scope.route, thread="parallel", anchor="parallel-anchor")))
+        for session, text in ((first, "first"), (second, "second"), (other, "parallel")):
+            self.engine.accept(Event(session.identity, "final", 1, "final", text))
+        # The head repeatedly receives a definite, retryable refusal.
+        for _ in range(14):
+            self.fake.fail_next("create", "rate_limit")
+            await self.runtime.recover_once()
+            self.assertEqual(first.phase.delivery, "pending")
+            self.assertFalse(second.phase.create_attempted)
+            self.assertEqual(other.phase.delivery, "confirmed")
+            attempts = self.fake.counts["create"]
+            await self.runtime.recover_once()
+            self.assertEqual(self.fake.counts["create"], attempts)
+            now[0] += 3
+        await self.runtime.recover_once()
+        self.assertEqual([event[2] for event in self.fake.history if event[0] == "create"],
+                         ["parallel", "first", "second"])
+
+    async def test_unavailable_predecessor_holds_only_its_own_continuation(self):
+        main = self.runtime.begin(self.scope)
+        self.fake.fail_next("create", "withdrawn")
+        self.assertFalse(await main.commit("original"))
+        followup = self.runtime.begin(self.scope, continuation=True)
+        next_turn = self.runtime.begin(replace(self.scope, inbound_message_id="next"))
+        for session in (followup, next_turn):
+            self.engine.accept(Event(session.identity, "final", 1, "final", "same body"))
+        await self.runtime.recover_once()
+        self.assertEqual((followup.phase.delivery, followup.phase.diagnostic),
+                         ("attention", "previous_delivery_unavailable"))
+        self.assertFalse(followup.phase.create_attempted)
+        self.assertEqual(next_turn.phase.delivery, "confirmed")
+
+    async def test_recovery_preserves_readback_identity_diagnostic(self):
+        session = self.runtime.begin(self.scope)
+        self.engine.accept(Event(session.identity, "final", 1, "final", "original"))
+        self.fake.fail_next("read", "wrong_identity")
+        await self.runtime.recover_once()
+        self.assertEqual((session.phase.delivery, session.phase.diagnostic),
+                         ("attention", "readback_identity_mismatch"))
+
+    async def test_rate_limited_seal_leaves_confirmed_body_and_releases_lane(self):
+        now = [10.0]
+        self.engine.clock = lambda: now[0]
+        first = self.runtime.begin(self.scope)
+        self.fake.fail_next("close", "rate_limit")
+        await first.commit("first")
+        self.assertEqual((first.phase.delivery, first.phase.seal), ("confirmed", "open"))
+        second = self.runtime.begin(replace(self.scope, inbound_message_id="second"))
+        self.engine.accept(Event(second.identity, "final", 1, "final", "second"))
+        await self.runtime.recover_once()
+        self.assertEqual((first.phase.seal, second.phase.delivery), ("open", "confirmed"))
+        now[0] += 3
+        await self.runtime.recover_once()
+        self.assertEqual(first.phase.seal, "closed")
+        self.assertEqual(len(self.fake.cards), 2)
 
     async def test_compaction_keeps_dedup_and_unresolved_body(self):
         reply = self.runtime.begin(self.scope)

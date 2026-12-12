@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import threading
 import time
 
@@ -20,6 +20,7 @@ class Scope:
     route: Route
     session_key: str
     inbound_message_id: str
+    header: dict | None = field(default=None, compare=False)
 
     def __post_init__(self):
         if not self.session_key or not self.inbound_message_id:
@@ -44,8 +45,10 @@ class Mailbox:
         self.final_candidate = None
         self.overflow = False
         self.tools = OrderedDict()
+        self._reported_running = OrderedDict()
         self.max_chars, self.max_tools = max_chars, max_tools
         self.deltas = self.coalesced = 0
+        self.progress = None
 
     def delta(self, text):
         with self.lock:
@@ -53,6 +56,7 @@ class Mailbox:
                 return
             if text is None:
                 self.text = ""
+                self.progress = ""
                 return
             self.deltas += 1
             self.coalesced += int(self.dirty)
@@ -61,36 +65,63 @@ class Mailbox:
                 return
             self.text += text
             self.dirty = True
+            if text:
+                # An explicit clear preserves producer order within a batch.
+                # Later commentary may replace it before the atomic drain.
+                self.progress = ""
 
     def commentary(self, text):
         with self.lock:
-            if not self.done:
-                if len(text) <= self.max_chars:
-                    self.text, self.dirty = text, True
-                else:
-                    self.overflow = True
+            if not self.done and text.strip() and not any(marker.startswith(text.strip()) for marker in ("NO_REPLY", "[SILENT]")):
+                # Public assistant commentary is progress, not answer text.
+                # Keep one bounded slot; do not collect private reasoning.
+                from .tool_display import safe_detail
+                self.progress = safe_detail(text, 180)
 
     def tool(self, tool_id, label, state, data=None):
         with self.lock:
             # finish() closes text observation, not the authoritative turn.
             # Tool completion can arrive before queued final delivery drains
             # this bounded mailbox; the Phase rejects events after commit.
-            previous = self.tools.get(tool_id, (None, None, {}))[2]
+            _, previous_state, previous = self.tools.get(tool_id, (None, None, {}))
+            if state == "running" and previous_state in {"done", "failed"}:
+                return  # a delayed start cannot undo a recorded completion
             self.tools[tool_id] = (label, state, {**previous, **(data or {})})
             if len(self.tools) > self.max_tools:
-                self.tools.popitem(last=False)
+                # Keep failures and callbacks that settle a running entry
+                # already passed downstream before dropping ordinary details.
+                lowest = 4
+                for key, (_, candidate, _) in self.tools.items():
+                    priority = (3 if candidate == "failed" else 1 if candidate == "running"
+                                else 2 if key in self._reported_running else 0)
+                    if priority < lowest:
+                        drop, lowest = key, priority
+                    if lowest == 0:
+                        break
+                del self.tools[drop]
 
     def finish(self, final_text=None):
         with self.lock:
             if not self.done:
                 self.done, self.final_candidate = True, final_text
 
-    def drain(self):
+    def drain(self, *, include_progress=False):
         with self.lock:
             snapshot = self.text if self.dirty else None
             tools = list(self.tools.items())
+            for tool_id, (_, state, _) in tools:
+                if state == "running":
+                    self._reported_running[tool_id] = None
+                    self._reported_running.move_to_end(tool_id)
+                    if len(self._reported_running) > self.max_tools:
+                        self._reported_running.popitem(last=False)
+                else:
+                    self._reported_running.pop(tool_id, None)
             self.dirty = False
             self.tools.clear()
+            if include_progress:
+                progress, self.progress = self.progress, None
+                return snapshot, tools, self.done, progress
             return snapshot, tools, self.done
 
 
@@ -165,7 +196,8 @@ class Runtime:
             active = sum(not p.terminal for p in self.engine.phases.values())
             if active >= self.max_active:
                 raise CapacityExceeded("stream capacity reached; keep native delivery")
-            self.engine.accept(Event(identity, "begin:0", 0, "begin"))
+            header = latest.header if continuation else scope.header
+            self.engine.accept(Event(identity, "begin:0", 0, "begin", data={"header": header} if header else {}))
         session = self.sessions.get(identity.key)
         if session is None:
             session = self.sessions[identity.key] = ReplySession(self, identity)
@@ -186,28 +218,57 @@ class Runtime:
             self._worker = asyncio.create_task(self._recover_loop())
 
     async def recover_once(self):
-        now = self.engine.clock()
-        for key, phase in list(self.engine.phases.items()):
+        topics = {}
+        for phase in list(self.engine.phases.values()):
             if (not phase.terminal or phase.archived or phase.delivery in {"attention", "withdrawn"}
-                    or phase.delivery == "confirmed" and phase.seal == "closed"
-                    or now < max(phase.retry_after, self._next_attempt.get(key, 0))):
+                    or phase.delivery == "confirmed" and phase.seal == "closed"):
                 continue
-            # All phases still use the same per-phase writer lock.
-            try:
-                await self.engine.sync(key)
-            except Conflict:
+            # Anchors identify individual messages; recovery lanes follow the
+            # destination topic so two long replies cannot interleave their parts.
+            topic = replace(phase.identity.route, anchor="")
+            topics.setdefault(topic, []).append(phase)
+
+        pending = iter(topics.values())
+
+        async def worker():
+            for phases in pending:
+                for phase in phases:
+                    due = max(phase.retry_after, self._next_attempt.get(phase.identity.key, 0))
+                    if self.engine.clock() >= due:
+                        await self._recover_phase(phase)
+                    # A backoff is still an outstanding delivery. Keep later
+                    # replies in this lane behind it, including between sweeps.
+                    if phase.delivery in {"pending", "unknown"}:
+                        break
+
+        await asyncio.gather(*(worker() for _ in range(min(4, len(topics)))))
+
+    async def _recover_phase(self, phase):
+        key = phase.identity.key
+        # All phases still use the same per-phase writer lock.
+        try:
+            await self.engine.sync(key)
+        except Conflict:
+            if phase.delivery != "attention":
                 phase.delivery, phase.diagnostic = "attention", "identity_conflict"
-                self.engine.store.save(phase)
-            attempts = self._attempts.get(key, 0) + 1
-            self._attempts[key] = attempts
-            self._next_attempt[key] = now + min(30, 2 ** min(attempts, 5))
-            if phase.delivery == "confirmed" and phase.seal == "closed":
-                self.recovered += 1
-                self._attempts.pop(key, None)
-                self._next_attempt.pop(key, None)
-            elif attempts >= 12 and phase.delivery != "confirmed":
-                phase.delivery, phase.diagnostic = "attention", "recovery_requires_receipt"
-                self.engine.store.save(phase)
+            self.engine.store.save(phase)
+        if phase.delivery in {"attention", "withdrawn"}:
+            self._attempts.pop(key, None)
+            self._next_attempt.pop(key, None)
+            return
+        if (self.engine.clock() < phase.retry_after
+                or phase.diagnostic == "waiting_for_previous_delivery" and phase.delivery == "pending"):
+            return
+        attempts = self._attempts.get(key, 0) + 1
+        self._attempts[key] = attempts
+        self._next_attempt[key] = self.engine.clock() + min(30, 2 ** min(attempts, 5))
+        if phase.delivery == "confirmed" and phase.seal == "closed":
+            self.recovered += 1
+            self._attempts.pop(key, None)
+            self._next_attempt.pop(key, None)
+        elif attempts >= 12 and phase.delivery != "confirmed":
+            phase.delivery, phase.diagnostic = "attention", "recovery_requires_receipt"
+            self.engine.store.save(phase)
 
     async def _recover_loop(self):
         while not self._stop.is_set():
