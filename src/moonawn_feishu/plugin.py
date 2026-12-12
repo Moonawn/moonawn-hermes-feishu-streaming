@@ -137,7 +137,7 @@ class ManagedConsumer:
         self.adapter, self.chat_id, self.cfg, self.metadata = adapter, chat_id, config, metadata
         continuation = bool(dispatch.consumers and dispatch.session and dispatch.session.phase.terminal == "final")
         self.session = adapter._moonawn.begin(dispatch.scope, continuation=continuation)
-        self._interim_notes = self.session.phase.river
+        self._interim_notes = self.session.phase.scene_flow
         dispatch.session = self.session
         dispatch.consumers += 1
         dispatch.consumer = self
@@ -1026,6 +1026,17 @@ def register(ctx):
                     {"chat_id", "reply_to", "metadata", "caption", "key_msg_type", "key_payload", "media_tag"})
     replacement = adapter_class(feishu.FeishuAdapter)
     replacement._moonawn_official_dependency = official_dependency
+    # Hermes 0.23.5 and the separate Feishu package share the native card ACL.
+    # Bind it only to our subclass, leaving the official platform untouched.
+    if not hasattr(feishu.FeishuAdapter, "_is_interactive_operator_authorized"):
+        if official_dependency:
+            from starflow_official.cards import is_operator_authorized
+        else:
+            from plugins.platforms.feishu.cards import is_operator_authorized
+        check_signature(is_operator_authorized, {"adapter", "open_id", "user_id", "union_id", "chat_id"})
+        replacement._moonawn_card_acl = is_operator_authorized
+    else:
+        check_signature(feishu.FeishuAdapter._is_interactive_operator_authorized, {"open_id"})
     undo = install_host_hooks(stream_consumer, GatewayTurnMixin, GatewayNotificationsMixin)
     undo_progress = None
     undo_features = None

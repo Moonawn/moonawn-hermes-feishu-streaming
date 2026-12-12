@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 from moonawn_feishu.controls import ControlService, panel_card
 from moonawn_feishu.engine import Engine
-from moonawn_feishu.headers import STYLE_LABELS, THEMES
+from moonawn_feishu.headers import SCENES, STYLE_LABELS, THEMES, header_choice
 from moonawn_feishu.model import Event, Identity, Phase, Route
 from moonawn_feishu.render import body_text, render
 from moonawn_feishu.runtime import Runtime, Scope
@@ -50,7 +50,7 @@ class HeaderTests(unittest.IsolatedAsyncioTestCase):
                                 ("metrics", {"eta": {"state": "finished"}})]:
                 self.assertEqual(images(render(replace(phase, **{attr: value}))), ["img_png"])
         self.assertEqual(len(signatures), len(THEMES))
-        self.assertEqual(self.wire.upload_image.await_count, 2 * len(THEMES) + 4)
+        self.assertEqual(self.wire.upload_image.await_count, 2 * len(THEMES) + 2)
 
     async def test_starflow_cache_and_partial_assets_are_isolated(self):
         import hashlib
@@ -59,7 +59,7 @@ class HeaderTests(unittest.IsolatedAsyncioTestCase):
                 raise OSError("optional asset unavailable")
             return "img_" + hashlib.sha256(data).hexdigest()[:8]
         self.wire.upload_image.side_effect = upload
-        await self.controls.set_header(self.source, "星流", "夜航")
+        await self.controls.set_header(self.source, "月下行舟", "夜航")
         header = self.controls.header(self.source)
         self.assertNotIn("tool", header)
         self.assertEqual(header["style"], "starflow")
@@ -69,12 +69,55 @@ class HeaderTests(unittest.IsolatedAsyncioTestCase):
                       tools={"t": {"label": "terminal", "state": "running"}})
         self.assertEqual(images(render(phase)), [header["gif"]])
         self.wire.upload_image.side_effect = lambda data: "img_recovered"
-        await self.controls.set_header(self.source, "心流")
+        await self.controls.set_header(self.source, "river")
         self.assertEqual(self.wire.upload_image.await_count, 7)
         self.assertEqual(self.controls.header(self.source)["tool"], "img_recovered")
         self.assertEqual(images(render(phase)), [header["gif"]])
-        await self.controls.set_header(self.source, "starflow")
+        await self.controls.set_header(self.source, "月下行舟")
         self.assertEqual(self.wire.upload_image.await_count, 7)
+
+    async def test_scene_selection_keeps_the_topic_and_uses_distinct_stage_art(self):
+        import hashlib
+        self.wire.upload_image.side_effect = lambda data: "img_" + hashlib.sha256(data).hexdigest()[:12]
+        other = SimpleNamespace(**{**vars(self.source), "thread_id": "other"})
+        await self.controls.set_header(other, "月下行舟", "原话题")
+        await self.controls.set_header(self.source, "心流", "雾港")
+        first = self.controls.header(self.source)
+        self.assertEqual(header_choice(first), "veil")
+        self.assertEqual(header_choice({"style": "starflow"}), "starflow")
+        panels = []
+        keys = set()
+        for edition, choices in (("veil", ("星流", "starflow", "回光", "洄光")), ("dust", ("复念", "浮念"))):
+            for choice in choices:
+                notice = await self.controls.set_header(self.source, choice)
+                self.assertIn(SCENES[edition].label, notice)
+                h = self.controls.header(self.source)
+                self.assertEqual(header_choice(h), edition)
+                self.assertEqual((h["style"], h["title"]), ("starflow", "雾港"))
+            keys.update(h[k] for k in ("png", "gif", "tool", "write"))
+            phase = Phase(Identity(self.route, "turn"), header=h)
+            card = render(phase)
+            header = card["body"]["elements"][0]
+            picture = header["columns"][1]["elements"][0]
+            self.assertEqual(picture["alt"]["content"], SCENES[edition].label)
+            self.assertEqual(picture.get("transparent", False), edition == "dust")
+            self.assertEqual("background_style" in header, edition == "veil")
+            self.assertEqual("style" in card["config"], edition == "veil")
+            self.assertEqual(images(card), [h["gif"]])
+            phase.tools["t"] = {"label": "terminal", "state": "running"}
+            self.assertEqual(images(render(phase)), [h["tool"]])
+            phase.tools["t"]["state"] = "done"
+            phase.body = "正文"
+            self.assertEqual(images(render(phase)), [h["write"]])
+            panels.append(render(phase)["body"]["elements"][1:])
+            for flags in (dict(activity_motion=False), dict(clarify_prompt="确认？"), dict(terminal="cancel"),
+                          dict(terminal="error"), dict(terminal="final"), dict(seal="closed")):
+                self.assertEqual(images(render(replace(phase, **flags))), [h["png"]])
+        self.assertEqual(len(keys), 8)
+        self.assertEqual(panels[0], panels[1])
+        self.assertEqual(header_choice(self.controls.header(other)), "river")
+        self.assertEqual(header_choice(first), "veil")
+        self.assertEqual(self.wire.upload_image.await_count, 6 + 8)
 
     async def test_preferences_scoped_cache_failure_and_immutable_continuation(self):
         await self.controls.set_header(self.source, "atlas", "星图笔记")
@@ -108,5 +151,7 @@ class HeaderTests(unittest.IsolatedAsyncioTestCase):
         fold = next(e for e in card["body"]["elements"] if e.get("element_id") == "display_settings")
         self.assertFalse(fold["expanded"])
         buttons = [c["elements"][0] for row in fold["elements"] if "columns" in row for c in row["columns"] if c["elements"][0]["text"]["content"] in STYLE_LABELS.values()]
-        self.assertEqual([b["text"]["content"] for b in buttons], [t.label for t in THEMES.values()])
+        self.assertEqual([b["text"]["content"] for b in buttons],
+                         [label for slug, label in STYLE_LABELS.items() if slug != "galaxy"])
+        self.assertEqual([b["text"]["content"] for b in buttons[:2]], ["洄光", "浮念"])
         self.assertEqual(sum(b["type"] == "primary" for b in buttons), 1)

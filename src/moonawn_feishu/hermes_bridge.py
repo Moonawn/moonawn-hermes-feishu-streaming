@@ -68,12 +68,20 @@ def inspect_hermes(root: Path, *, catalog=False, feishu_package=None) -> dict:
         ("gateway/run_turn.py", "GatewayTurnMixin", "_run_agent_mark_streamed_delivery", {"response", "turn_ctx"}),
         ("gateway/run_notifications.py", "GatewayNotificationsMixin", "_deliver_queued_first_response", {"stream_consumer", "session_key", "inbound_message_id", "deliver_media"}),
     ]
+    adapter_dir = (feishu_package or root / "starflow_official") if catalog else root / "plugins/platforms/feishu"
+    if catalog or (adapter_dir / "cards/authz.py").is_file():
+        path = ("starflow_official" if catalog else "plugins/platforms/feishu") + "/cards/authz.py"
+        requirements.append((path, None, "is_operator_authorized",
+                             {"adapter", "open_id", "user_id", "union_id", "chat_id"}))
+    else:
+        requirements.append(("plugins/platforms/feishu/adapter.py", "FeishuAdapter",
+                             "_is_interactive_operator_authorized", {"open_id"}))
     results = []
     for path, cls, method, expected in requirements:
         if catalog and method == "_handle_sessions_command":
             method = "_resume_listing_rows"
             expected = {"source", "session_key", "allow_all", "include_unnamed", "search_query"}
-        target = root / path
+        target = adapter_dir / "cards/authz.py" if cls is None else root / path
         if catalog and cls == "FeishuAdapter":
             path = "starflow_official/adapter.py"
             target = feishu_package / "adapter.py" if feishu_package else root / path
@@ -88,7 +96,8 @@ def inspect_hermes(root: Path, *, catalog=False, feishu_package=None) -> dict:
             for node in ast.walk(tree):
                 # Consumer class may carry a platform prefix across releases;
                 # verify method + actual class name in the report, no silent skip.
-                if isinstance(node, ast.ClassDef) and (node.name == cls or cls == "StreamConsumer" and node.name.endswith("StreamConsumer")):
+                if (cls is None and node is tree) or (isinstance(node, ast.ClassDef) and (
+                        node.name == cls or cls == "StreamConsumer" and node.name.endswith("StreamConsumer"))):
                     for member in node.body:
                         if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.name == method:
                             args = {a.arg for a in member.args.args + member.args.kwonlyargs + member.args.posonlyargs}

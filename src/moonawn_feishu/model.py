@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import time
+from .headers import SCENES
 from .tool_display import clean_tool_data
 
 
@@ -105,8 +106,8 @@ class Phase:
         return self.header_layout >= 5 and self.header.get("style") == "starflow"
 
     @property
-    def river(self) -> bool:
-        return self.native_flow and self.header_layout >= 6 and self.header.get("edition") == "river"
+    def scene_flow(self) -> bool:
+        return self.native_flow and self.header_layout >= 6 and self.header.get("edition") in SCENES
 
     @property
     def compact_footer(self) -> bool:

@@ -163,7 +163,7 @@ class ReplySession:
         current = self.phase
         seq = current.seq + 1
         first_public = kind == "snapshot" and current.native_flow and current.typing and not current.body.strip()
-        first_tool = (current.river and kind == "tool" and kwargs.get("tool_state") == "running"
+        first_tool = (current.scene_flow and kind == "tool" and kwargs.get("tool_state") == "running"
                       and not current.create_attempted and not current.tool_count and not current.body)
         phase = self.runtime.engine.accept(Event(self.identity, f"{kind}:{seq}", seq, kind, text, **kwargs))
         self.queue.schedule(terminal=bool(phase.terminal),

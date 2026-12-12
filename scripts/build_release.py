@@ -34,6 +34,10 @@ def build(output_dir=None):
             files['moonawn_feishu/art/' + name] = art / name
     for name in ('starflow-tool.gif', 'starflow-write.gif', 'starflow-pause.png', 'starflow-error.png'):
         files['moonawn_feishu/art/' + name] = art / name
+    for scene in ('veil', 'dust'):
+        for stage in ('still.png', 'wait.gif', 'tool.gif', 'write.gif'):
+            name = f'{scene}-{stage}'
+            files['moonawn_feishu/art/' + name] = art / name
     for name in ('installation.md', 'architecture.md', 'acceptance.md', 'session-experience.md',
                  'feishu-api-contract.md', 'THIRD_PARTY_NOTICES.md', 'source-lock.json',
                  'host-contract.json', 'feature-host-contract.json', 'interaction-design.md',

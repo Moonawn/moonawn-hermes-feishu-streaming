@@ -9,7 +9,7 @@ import json
 import re
 import time
 
-from .headers import STYLE_LABELS, column
+from .headers import SCENES, STYLE_ALIASES, STYLE_LABELS, column, header_choice
 from .model import Conflict, FOOTER_COMPACT, FOOTER_DEFAULT, Route, digest
 from .render import safe_tool_label, disclosure, literal, md
 from .transport import Ref, Rejected, Unavailable, UnknownOutcome, RateLimited
@@ -74,7 +74,8 @@ def panel_card(rows, current, actions, *, busy=False, typing=True, motion=True, 
         '最近请求输入与累计用量分开；上限来自原生配置，不代表实时上下文占用。\n'
         '耗时计至执行结束，不含入站排队与投递确认；均速包含工具等待，不等于模型解码速率。\n'
         '预计时间只在运行中有足够历史样本时显示。')], element_id='metrics_help'))
-    elements.append(disclosure("显示设置 · " + STYLE_LABELS.get(header_style, "原版星系"),
+    label = "心流 · 星轨" if header_style == "starflow" else STYLE_LABELS.get(header_style, "原版星系")
+    elements.append(disclosure("显示设置 · " + label,
                                settings, element_id="display_settings"))
     return {"schema": "2.0", "config": {"update_multi": True, "streaming_mode": False,
             "enable_forward": False, "summary": {"content": "Hermes 会话工作台"}},
@@ -131,8 +132,7 @@ class ControlService:
 
     async def set_header(self, source, choice, title=None):
         from .activity_asset import prepare_theme
-        if choice == "星流":  # original Chinese command alias
-            choice = "starflow"
+        choice = STYLE_ALIASES.get(choice, choice)
         slug = next((s for s, label in STYLE_LABELS.items() if choice in (s, label)), None)
         if slug is None:
             return "可选卡头：" + "、".join(STYLE_LABELS.values())
@@ -148,10 +148,8 @@ class ControlService:
                 old = self.header(source)
                 header = {"style": slug, **images,
                           "title": old.get("title", "") if title is None else "" if title == "-" else title}
-                if slug == "starflow":
-                    # Only these image keys contain a full-bleed landscape.
-                    # Existing selections keep their transparent artwork until reselected.
-                    header["edition"] = "river"
+                if slug in SCENES:
+                    header.update(style="starflow", edition=slug)
             self.store.save_operation(self.topic_pref_key(source, "header"), header)
         return "已选「" + STYLE_LABELS[slug] + "」，从本话题下一条答复生效。"
 
@@ -251,7 +249,7 @@ class ControlService:
             records["control:" + nonce] = {"panel": panel, "action": name.split(":")[0],
                 "target": target, "state": "ready", "expires_at": state["expires_at"]}
         card = panel_card(rows, current, actions, busy=self.busy(source), typing=self.typing(source),
-                          motion=self.motion(source), notice=notice, header_style=self.header(source).get("style", "galaxy"),
+                          motion=self.motion(source), notice=notice, header_style=header_choice(self.header(source)),
                           footer=self.footer(source))
         route = self.route(source, anchor)
         if replace_page is not None:
@@ -276,6 +274,24 @@ class ControlService:
         self.store.save_operation("panel:" + panel, state)
         return ref
 
+    def _authorized_owner(self, operator, source):
+        open_id = getattr(operator, "open_id", None)
+        if not isinstance(open_id, str) or not open_id.strip():
+            return False
+        check = getattr(self.adapter, "_moonawn_card_acl", None)
+        if check is None:
+            legacy = getattr(self.adapter, "_is_interactive_operator_authorized", None)
+            return open_id == source["user_id"] and callable(legacy) and legacy(open_id) is True
+        # The official sender profile prefers the tenant id and falls back to
+        # the open id. An admin who did not open this panel still cannot use it.
+        user_id = getattr(operator, "user_id", "") or ""
+        union_id = getattr(operator, "union_id", "") or ""
+        if not source.get("user_id") or source["user_id"] not in (open_id, user_id):
+            return False
+        if source.get("user_id_alt") and union_id and source["user_id_alt"] != union_id:
+            return False
+        return check(open_id, user_id=user_id, union_id=union_id, chat_id=source["chat_id"]) is True
+
     def validate(self, data):
         event, header = getattr(data, "event", None), getattr(data, "header", None)
         action = getattr(event, "action", None)
@@ -295,8 +311,7 @@ class ControlService:
                 or not getattr(header, "event_id", None) or getattr(header, "app_id", None) != self.adapter._app_id
                 or not panel["message_id"] or getattr(context, "open_message_id", None) != panel["message_id"]
                 or getattr(context, "open_chat_id", None) != panel["source"]["chat_id"]
-                or getattr(operator, "open_id", None) != panel["source"]["user_id"]
-                or not self.adapter._is_interactive_operator_authorized(operator.open_id)):
+                or not self._authorized_owner(operator, panel["source"])):
             raise Conflict("control identity mismatch")
         return nonce, op, panel
 

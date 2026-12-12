@@ -234,7 +234,7 @@ class Engine:
                   and not any(e.get("element_id") == "long_preview_notice" for e in elements)):
                 # A blank markdown component is a valid anchor for formatted
                 # openings. Never cut a heading, link, fence or grapheme in half.
-                opening = opening_phrase(text, formatted=p.river) if len(text) >= 32 else text
+                opening = opening_phrase(text, formatted=p.scene_flow) if len(text) >= 32 else text
                 next(e for e in elements if e.get("element_id") == "answer")["content"] = opening
         render_hash = fingerprint(card)
         structure_hash = structure_fingerprint(card)

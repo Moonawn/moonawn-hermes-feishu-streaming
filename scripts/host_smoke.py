@@ -143,7 +143,7 @@ async def check():
         diagnosis = doctor.diagnose(Path('/opt/hermes'))
         assert diagnosis['passed'], diagnosis
         assert len(doctor.inspect_hermes(Path('/opt/hermes'), catalog=catalog,
-                   feishu_package=Path('/opt/starflow_official') if catalog else None)['checks']) == 19
+                   feishu_package=Path('/opt/starflow_official') if catalog else None)['checks']) == 20
         # Actual native per-chat guard: an unrelated slow command cannot hold
         # /stop behind its reply. Admission remains the native handle_message.
         stop_adapter = object.__new__(entry.adapter_factory)
@@ -259,16 +259,24 @@ async def check():
             assert snapshot["iteration"] == 2 and snapshot["tools_done"] == 1
             from lark_oapi.event.callback.model.p2_card_action_trigger import P2CardActionTrigger
             controls_mod = importlib.import_module(package + "controls")
-            adapter._app_id, adapter._moonawn_profile = "fake-app", "fake-profile"
-            adapter._is_interactive_operator_authorized = lambda user: user == "synthetic-owner"
+            click_adapter = object.__new__(entry.adapter_factory)
+            click_adapter._app_id, click_adapter._moonawn_profile = "fake-app", "fake-profile"
+            click_adapter._admins, click_adapter._allowed_group_users = set(), {"synthetic-owner"}
             own_store.save_operation("control:synthetic", {"panel": "synthetic"})
             own_store.save_operation("panel:synthetic", {"profile": "fake-profile", "source": source.to_dict(), "message_id": "synthetic-card"})
             callback = P2CardActionTrigger({"header": {"app_id": "fake-app", "event_id": "synthetic-event"},
                 "event": {"action": {"value": {"moonawn_action": "synthetic"}},
                           "operator": {"open_id": "synthetic-owner"},
                           "context": {"open_chat_id": "synthetic-chat", "open_message_id": "synthetic-card"}}})
-            controls = controls_mod.ControlService(adapter, own_store, None)
+            controls = controls_mod.ControlService(click_adapter, own_store, None)
             assert controls.validate(callback)[0] == "synthetic"
+            click_adapter._allowed_group_users = {"synthetic-other"}
+            try:
+                controls.validate(callback)
+            except controls_mod.Conflict:
+                pass
+            else:
+                raise AssertionError("official operator ACL was bypassed")
             if catalog:
                 # The real host performs the filtering. A second chat must not
                 # leak a preview even if a wide query returned its identifier.

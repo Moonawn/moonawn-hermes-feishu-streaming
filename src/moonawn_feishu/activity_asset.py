@@ -100,12 +100,18 @@ STARFLOW_STAGES = {"tool": "gif", "write": "gif", "pause": "png", "error": "png"
 
 async def prepare_theme(store, wire, binding, slug):
     """Only invoked on explicit style selection. Optional images can fail independently."""
-    from .headers import THEMES
-    if slug not in THEMES:
+    from .headers import SCENES, THEMES
+    if slug == "river":
+        # Preserve the shipped river assets and their existing upload cache.
+        names = {"png": "starflow.png", "gif": "starflow.gif"}
+        names.update({stage: f"starflow-{stage}.{ext}" for stage, ext in STARFLOW_STAGES.items()})
+    elif slug in SCENES:
+        names = {"png": f"{slug}-still.png", "gif": f"{slug}-wait.gif",
+                 "tool": f"{slug}-tool.gif", "write": f"{slug}-write.gif"}
+    elif slug in THEMES and slug != "starflow":
+        names = {"png": f"{slug}.png", "gif": f"{slug}.gif"}
+    else:
         raise ValueError("unknown theme")
-    names = {"png": f"{slug}.png", "gif": f"{slug}.gif"}
-    if slug == "starflow":
-        names.update({stage: f"{slug}-{stage}.{ext}" for stage, ext in STARFLOW_STAGES.items()})
 
     async def asset(name):
         return await _prepare_asset(store, wire, binding, name, files(__package__).joinpath("art", name).read_bytes)

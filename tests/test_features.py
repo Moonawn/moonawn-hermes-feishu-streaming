@@ -290,6 +290,33 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
             action=action, operator=NS(open_id="owner"),
             context=NS(open_chat_id="chat", open_message_id="panel_1")))
 
+    async def test_native_card_acl_requires_owner_and_current_chat_permission(self):
+        click = self.click("洄光")
+        calls = []
+
+        def authorize(open_id, **identity):
+            calls.append((open_id, identity))
+            return identity["chat_id"] == "chat" and identity["union_id"] == "allowed"
+
+        del self.adapter._is_interactive_operator_authorized
+        with self.assertRaises(Conflict):
+            self.service.validate(click)
+        self.adapter._moonawn_card_acl = authorize
+        click.event.operator = NS(open_id="stranger", user_id="other", union_id="allowed")
+        with self.assertRaises(Conflict):
+            self.service.validate(click)
+        self.assertFalse(calls)
+        click.event.operator = NS(open_id="scoped", user_id="owner", union_id="denied")
+        with self.assertRaises(Conflict):
+            self.service.validate(click)
+        click.event.operator.union_id = "allowed"
+        self.assertEqual(self.service.validate(click)[1]["target"], "veil")
+        self.assertEqual(calls[-1], ("scoped", dict(user_id="owner", union_id="allowed", chat_id="chat")))
+        click.event.context.open_chat_id = "other"
+        with self.assertRaises(Conflict):
+            self.service.validate(click)
+        self.assertEqual(len(calls), 2)
+
     async def test_switch_retains_native_origin_and_one_shot(self):
         data = self.click("继续")
         await self.service.callback(data)

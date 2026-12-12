@@ -6,7 +6,7 @@ from html import escape
 from copy import deepcopy
 import re
 import math
-from .headers import RIVER_THEME, THEMES, colors, river_header, starflow_art, themed_header
+from .headers import SCENES, THEMES, colors, scene_header, starflow_art, themed_header
 from .tool_display import redact_paths
 from .model import Phase, digest
 from .telemetry import (TIMELINE_LIMIT, cache_hit, metric_lines, output_speed, remaining_time_detail,
@@ -350,7 +350,7 @@ def _counter_group(part):
     return label + "\u00a0" + value
 
 
-def usage_panel(metrics, *, minimal=False, flow=False, layered=False, river=False):
+def usage_panel(metrics, *, minimal=False, flow=False, layered=False, scene=False):
     """Split the scan line from secondary counters for the native Starflow disclosure."""
     usage = metrics.get("usage")
     missing = "未回报" if metrics.get("eta", {}).get("state") == "finished" else "待回报"
@@ -419,7 +419,7 @@ def usage_panel(metrics, *, minimal=False, flow=False, layered=False, river=Fals
         add("用量", [missing])
         add("缓存", [f"命中 {missing}"])
 
-    if minimal and not river:
+    if minimal and not scene:
         model = safe_model_name(metrics.get("model")) or missing
         speed = output_speed(metrics) or ("不可计算" if isinstance(usage, dict) and "output" in usage else missing)
         if not layered or model != missing or output_speed(metrics):
@@ -429,7 +429,7 @@ def usage_panel(metrics, *, minimal=False, flow=False, layered=False, river=Fals
         add("调用", calls)
     request = []
     model = safe_model_name(metrics.get("model"))
-    if flow and not river and not minimal and model and model != starflow_model(metrics):
+    if flow and not scene and not minimal and model and model != starflow_model(metrics):
         request.append("模型 " + model)
     context = metrics.get("request_context")
     if isinstance(context, dict) and isinstance(context.get("input"), int) and isinstance(context.get("limit"), int) and context["limit"] > 0:
@@ -469,7 +469,7 @@ def activity_rows(phase, metrics):
     current = metrics.get("iteration", 0)
     iterations = sorted(set(groups) | set(observations) | ({current} if current else set()))[-TIMELINE_LIMIT:]
     rows, shown = [], 0
-    if metrics.get("progress") and not phase.terminal and (not phase.river or phase.body):
+    if metrics.get("progress") and not phase.terminal and (not phase.scene_flow or phase.body):
         from .tool_display import safe_detail
         rows.append(md("进展 · " + literal(safe_detail(metrics["progress"], 180))))
     # Older retained exceptions get a disclosure after the recent rounds.
@@ -545,8 +545,8 @@ def activity_rows(phase, metrics):
         lead = "至少" if phase.tool_count_capped else "已记录"
         rows.append(md(f"<font color='grey'>{lead} {count} 次调用 · 保留 {shown} 项摘要</font>"))
     if phase.native_flow:
-        facts = usage_panel(metrics, minimal=phase.compact_footer, flow=True, layered=True, river=phase.river)
-        if phase.river:
+        facts = usage_panel(metrics, minimal=phase.compact_footer, flow=True, layered=True, scene=phase.scene_flow)
+        if phase.scene_flow:
             # Model and topic identify the trace, not the answer. Show once on opening.
             details = []
             title = phase.header.get("title", "")
@@ -608,7 +608,7 @@ def stage_display(phase):
     return "待首字", "turquoise", "等待首段回复"
 
 
-def river_summary(phase, metrics, status, tool_running):
+def scene_summary(phase, metrics, status, tool_running):
     """One native tap target; only the current action competes with the text."""
     action = ""
     if tool_running:
@@ -644,7 +644,7 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
     status, tag_color, detail = stage_display(phase)
     waiting = bool(phase.clarify_prompt or phase.status == "waiting" or metrics.get("waiting"))
     tool_running = status == "调用中"
-    river_title = river_summary(phase, metrics, status, tool_running) if phase.river else ""
+    scene_title = scene_summary(phase, metrics, status, tool_running) if phase.scene_flow else ""
     if phase.identity.phase:
         status = f"补充答复 {phase.identity.phase} · {status}"
 
@@ -695,9 +695,10 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                 status = status.replace("答复完成", "已完成").replace("待首字", "生成中")
             shade = "green" if phase.terminal == "final" else "grey" if tag_color == "neutral" else tag_color
             badge["content"] = f"<font color='{shade}'>{literal(status)}</font>"
-        if phase.river:
+        if phase.scene_flow:
             topic = phase.header.get("title", "")
-            elements[0] = river_header(literal(topic) if len(topic) <= 5 else "", art)
+            scene = SCENES[phase.header["edition"]]
+            elements[0] = scene_header(literal(topic) if len(topic) <= 5 else "", art, scene)
             # The host's public interim message is transient, never part of the
             # cumulative answer, the chat summary or the final read-back.
             if not (phase.body or phase.terminal or waiting) and metrics.get("progress"):
@@ -744,9 +745,9 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
     number = "" if phase.native_flow and not metrics.get("iteration") else f" {loop}"
     title = f"**Agentloop{number}**" + (f"<font color='grey'> · {content}</font>" if line else "")
     rows = activity_rows(phase, metrics)
-    if not phase.river:
+    if not phase.scene_flow:
         elements.append({"tag": "hr", "element_id": "metrics_rule"})
-    elements.append(disclosure(river_title or title, rows, element_id="metrics"))
+    elements.append(disclosure(scene_title or title, rows, element_id="metrics"))
     if flow:
         elements[-1]["header"]["padding"] = "2px 0px 2px 0px"
     if phase.terminal == "final" and phase.mode == "card" and not starflow:
@@ -769,8 +770,9 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
         }}
     if themed and not starflow:
         doc["config"]["style"] = {"color": colors(THEMES[style])}
-    if phase.river:
-        doc["config"]["style"] = {"color": colors(RIVER_THEME)}
+    if phase.scene_flow:
+        if scene.background:
+            doc["config"]["style"] = {"color": colors(scene)}
         doc["body"]["vertical_spacing"] = "8px"
         doc["body"]["padding"] = "10px 12px 10px 12px"
     if large_body or len(json.dumps(doc, ensure_ascii=False).encode()) > CARD_BYTES:

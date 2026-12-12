@@ -22,7 +22,23 @@ THEMES = {
     "atlas": Theme("天青星图", "218,232,231", "36,77,83", "139,105,51", "✶"),
     "eclipse": Theme("双星凌日", "48,33,55", "249,228,220", "242,187,147", "◐"),
 }
-STYLE_LABELS = {"galaxy": "原版星系", **{slug: theme.label for slug, theme in THEMES.items()}}
+# Scene choices share the persisted starflow style and the same native controls.
+# An empty palette inherits the client's light or dark surface.
+SCENES = {
+    "veil": Theme("洄光", "12,15,31", "238,237,248", "171,186,227", ""),
+    "dust": Theme("浮念", "", "", "", ""),
+    "river": Theme("月下行舟", "14,38,57", "250,248,229", "157,203,204", ""),
+}
+STYLE_LABELS = {"galaxy": "原版星系", **{k: v.label for k, v in SCENES.items()},
+                **{k: v.label for k, v in THEMES.items() if k != "starflow"}}
+STYLE_ALIASES = {"星流": "veil", "心流": "veil", "starflow": "veil", "回光": "veil", "复念": "dust"}
+
+
+def header_choice(header):
+    style = header.get("style", "galaxy")
+    if style == "starflow" and header.get("edition") in SCENES:
+        return header["edition"]
+    return style
 
 
 def colors(theme):
@@ -35,22 +51,25 @@ def column(elements, weight=0):
             "vertical_align": "center", "elements": elements}
 
 
-def river_header(title, art_key):
+def scene_header(title, art_key, scene):
     """Native label, variable width art. Never bake the topic or any text into the GIF."""
-    mark = "<font color='cus-1'>\u2002**心流**</font>"
+    native = not scene.background
+    mark = "**心流**" if native else "<font color='cus-1'>\u2002**心流**</font>"
     if title and title != "心流":
-        mark += f"  <font color='cus-2'>{title}</font>"
+        mark += f"  <font color='{'grey' if native else 'cus-2'}'>{title}</font>"
     label = {"tag": "markdown", "text_size": "normal_v2", "content": mark}
     columns = [column([label], 0 if art_key else 1)]
     if art_key:
-        columns.append(column([{"tag": "img", "img_key": art_key, "alt": {"tag": "plain_text", "content": "月下行舟"},
-                                "scale_type": "fit_horizontal", "preview": False}], 1))
-    return {"tag": "column_set", "element_id": "status", "flex_mode": "none", "columns": columns,
-            "background_style": "cus-0", "horizontal_spacing": "0px",
+        picture = {"tag": "img", "img_key": art_key, "alt": {"tag": "plain_text", "content": scene.label},
+                   "scale_type": "fit_horizontal", "preview": False}
+        if native:
+            picture["transparent"] = True
+        columns.append(column([picture], 1))
+    row = {"tag": "column_set", "element_id": "status", "flex_mode": "none", "columns": columns}
+    if native:
+        return {**row, "horizontal_spacing": "8px", "padding": "0px"}
+    return {**row, "background_style": "cus-0", "horizontal_spacing": "0px",
             "padding": "0px 0px 0px 12px" if art_key else "6px 12px 6px 12px"}
-
-
-RIVER_THEME = Theme("心流", "14,38,57", "250,248,229", "157,203,204", "")
 
 
 def starflow_art(header, *, terminal, waiting, animate, tool_running, has_body):
