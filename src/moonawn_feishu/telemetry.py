@@ -198,7 +198,8 @@ class TurnTelemetry:
         with self.lock:
             if self._frozen is not None:
                 return dict(self._frozen)
-            elapsed = max(0, (self.ended if self.ended is not None else self.clock()) - self.started)
+            now = self.ended if self.ended is not None else self.clock()
+            elapsed = max(0, now - self.started)
             counts = {k: max(0, int(getattr(self.agent, name, 0) or 0) - self.baseline.get(k, 0))
                       for k, name in COUNTERS.items()} if self.agent is not None else {}
             # A provider may omit usage. Cumulative counter deltas are reported
@@ -224,7 +225,6 @@ class TurnTelemetry:
             # This is an end-to-end average of REPORTED output, including
             # thinking/tool waits; it is not the provider's decoding speed.
             rate = round(usage["output"] / elapsed, 1) if usage is not None and elapsed > 0 else None
-            now = self.ended if self.ended is not None else self.clock()
             timeline = [{"iteration": s["iteration"],
                          "model_elapsed": round(max(0, (s["model_end"] if s["model_end"] is not None else now) - s["start"]), 1),
                          "model_active": s["model_end"] is None,
@@ -234,7 +234,7 @@ class TurnTelemetry:
             if self.first_body is not None:
                 timing = {"first_body_s": round(max(0, self.first_body - self.started), 2),
                           "output_span_s": round(max(0, now - self.first_body), 2)}
-            return {"elapsed": int(elapsed), "iteration": self.iteration,
+            return {"elapsed": int(elapsed), "elapsed_s": round(elapsed, 2), "iteration": self.iteration,
                     **timing, **({"session_tag": self.session_tag} if self.session_tag else {}),
                     "model": self.display_model, "output_rate": rate, "rate_basis": "turn_elapsed",
                     "api_calls": counts.get("api_calls") if getattr(self.agent, "session_api_calls", None) is not None else None, "usage": usage,
@@ -281,6 +281,35 @@ def safe_model_name(value):
 def output_speed(metrics):
     rate = metrics.get("output_rate") if metrics.get("usage") is not None and metrics.get("rate_basis") == "turn_elapsed" else None
     return f"{rate:,.1f} tok/s" if rate is not None else None
+
+
+def starflow_model(metrics):
+    model = safe_model_name(metrics.get("model")) or "模型 —"
+    return model if len(model) <= 22 else model[:12] + "…" + model[-8:]
+
+
+def starflow_line(metrics, *, minimal=False):
+    """One soft-wrapping line. Keep each quantity and unit together on narrow clients."""
+    seconds = metrics.get("elapsed_s", metrics.get("elapsed"))
+    elapsed = "—"
+    if seconds is not None:
+        tenths = round(max(0, seconds) * 10)
+        minutes, remainder = divmod(tenths, 600)
+        elapsed = (f"{minutes}m{remainder / 10:04.1f}s" if minutes else
+                   f"{seconds * 1000:.0f}ms" if seconds < 1 else f"{tenths / 10:.1f}s")
+    usage = metrics.get("usage")
+    token = "—"
+    if isinstance(usage, dict) and all(type(usage.get(k)) is int and usage[k] >= 0 for k in ("input", "output")):
+        total = usage["input"] + usage["output"]
+        token = (f"{total / 1_000_000:.1f}M" if total >= 999_950 else
+                 f"{total / 1000:.1f}K" if total >= 10_000 else f"{total:,}")
+    fields = [elapsed, token + " Token"]
+    if not minimal:
+        hit = cache_hit(usage)
+        hit = hit.replace(".00%", "%") if hit else "—"
+        fields.insert(1, starflow_model(metrics))
+        fields.extend([f"命中 {hit}", output_speed(metrics) or "— tok/s"])
+    return " · ".join(field.replace(" ", "\u00a0") for field in fields)
 
 
 def metric_lines(metrics, *, compact=False, minimal=False, starflow=False):

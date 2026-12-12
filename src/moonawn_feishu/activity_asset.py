@@ -95,14 +95,23 @@ async def prepare_galaxy(store, wire, binding):
     return await _prepare_asset(store, wire, binding, "galaxy", galaxy_bytes)
 
 
+STARFLOW_STAGES = {"tool": "gif", "write": "gif", "pause": "png", "error": "png"}
+
+
 async def prepare_theme(store, wire, binding, slug):
+    """Only invoked on explicit style selection. Optional images can fail independently."""
     from .headers import THEMES
     if slug not in THEMES:
         raise ValueError("unknown theme")
-    async def asset(ext):
-        name = f"{slug}.{ext}"
+    names = {"png": f"{slug}.png", "gif": f"{slug}.gif"}
+    if slug == "starflow":
+        names.update({stage: f"{slug}-{stage}.{ext}" for stage, ext in STARFLOW_STAGES.items()})
+
+    async def asset(name):
         return await _prepare_asset(store, wire, binding, name, files(__package__).joinpath("art", name).read_bytes)
-    return await asyncio.gather(asset("png"), asset("gif"))
+
+    keys = await asyncio.gather(*(asset(name) for name in names.values()))
+    return {stage: key for stage, key in zip(names, keys) if key}
 
 
 async def _prepare_asset(store, wire, binding, name, load):

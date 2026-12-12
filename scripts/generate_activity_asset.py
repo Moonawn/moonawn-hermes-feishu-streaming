@@ -146,50 +146,112 @@ def generate_galaxy(animation, still):
 
 
 def generate_starflow(animation, still):
-    """One transparent ribbon, rendered offline. Motion encodes activity only."""
-    width, height = 800, 50
-    palette = [(0, 0, 0), (49, 164, 152), (102, 198, 183), (88, 154, 175),
-               (135, 172, 206), (202, 164, 104), (234, 181, 100), (243, 204, 139)]
-    rng = random.Random(21)
-    dust = [(rng.randrange(30, width-30), rng.uniform(-14, 14)) for _ in range(64)]
+    """Author a set of transparent 2x ribbons. All curves share the same endpoints.
 
-    def wave(x):
-        u = x / width
-        return height/2 + 8*math.sin(math.tau*u+.6) + 2*math.cos(13*u+1)
+    The short strokes and glints work on both dark and light card surfaces.
+    Motion follows a closed time cycle, never representing a percentage.
+    """
+    w, h = 864, 60
+    outputs = {mode: animation.with_name(f"{animation.stem}-{mode}.{ext}") for mode, ext in
+               (("tool", "gif"), ("write", "gif"), ("pause", "png"), ("error", "png"))}
+    for path in [animation, still, *outputs.values()]:
+        if path.exists():
+            raise FileExistsError(path)
+    palette = [(0, 0, 0), (37, 132, 143), (39, 167, 162), (96, 206, 187),
+               (135, 231, 208), (76, 134, 178), (122, 164, 213), (166, 181, 222),
+               (196, 135, 59), (237, 171, 76), (255, 216, 139), (255, 242, 199),
+               (197, 92, 77), (234, 129, 95), (246, 169, 126), (56, 152, 171)]
+    rng = random.Random(328)
+    dust = [(rng.uniform(.10, .91), rng.uniform(-17, 17), rng.random()) for _ in range(80)]
 
-    def frame(t=None):
-        image = Image.new('P', (width, height))
-        image.putpalette([c for rgb in palette for c in rgb] + [0]*(768-3*len(palette)))
-        pen = ImageDraw.Draw(image)
-        for s in (-8, -5, -3, 3, 6, 8, 0):
-            for x in range(12, width-12):
-                u = x/width
-                if s and (x+s) % 5 == 0:
+    def wave(u, strand=0, breath=0):
+        bell = math.sin(math.pi*u)
+        return h/2 + bell * (math.sin(6.8*u-.6)*6 +
+                              strand*(9+breath)*math.sin(10*u+.45))
+
+    def frame(mode, t=0):
+        im = Image.new("P", (w, h), 0)
+        im.putpalette([v for rgb in palette for v in rgb] + [0]*(768-3*len(palette)))
+        draw = ImageDraw.Draw(im)
+        pulse = (1-math.cos(math.tau*t))/2
+        breath = 3*pulse if mode == "wait" else 0
+        warm = 12 if mode == "error" else 8
+        active = mode in {"wait", "tool", "write"}
+
+        def coord(u, lane=0):
+            return round(6+(w-12)*u), round(wave(u, lane, breath))
+
+        def glint(u, r, lane=0, tint=8):
+            x, y = coord(u, lane)
+            for i in range(-r, r+1):
+                half = round(1.45*r*(1-(abs(i)/r)**.5)**2)
+                draw.line((x-half, y+i, x+half, y+i), fill=tint+1 if abs(i) < r*.7 else tint)
+            draw.ellipse((x-3,y-3,x+3,y+3),fill=tint+2)
+
+        # Detached dust, then three woven filaments in cool and warm ink.
+        for u, offset, seed in dust:
+            x, y = coord(u)
+            y += round(offset + (2*math.sin(math.tau*(seed+t)) if active else 0))
+            draw.point((x, y), fill=6 if seed < .5 else 2)
+            if seed > .86:
+                draw.line((x-1,y,x+1,y), fill=warm+1)
+        for lane in (-1, 1, 0):
+            for i in range(w-12):
+                u = i/(w-12)
+                if lane and (i % 6 == 0 or u < .07 or u > .95):
                     continue
-                y = wave(x) + s*math.sin(math.pi*u)*(.75*math.sin(12*u+s*.05)+.46*math.cos(15*u+1))
-                tone = (2 if s else 1) if u < .59 else (4 if s else 3) if u < .82 else 5
-                pen.line((x, round(y), x, round(y)+(not s)), fill=tone)
-        for x, offset in dust:
-            pen.point((x, round(wave(x)+offset)), fill=4 if offset < 0 else 2)
-        for x, size in [(181, 4), (513, 3), (682, 6)]:
-            y = round(wave(x))
-            pen.polygon([(x-2*size,y),(x-2,y-1),(x,y-size),(x+2,y-1),(x+2*size,y),
-                         (x+2,y+1),(x,y+size),(x-2,y+1)],fill=6 if x>600 else 1)
-        if t is not None:
-            for offset in (0, .49):
-                x = round(((t+offset)%1)*(width+108))-24
-                for i in range(68):
-                    xx = x-i
-                    if 12 <= xx < width-12:
-                        y = round(wave(xx))
-                        r = 3 if i<6 else 2 if i<20 else 1
-                        pen.line((xx, y-r, xx, y+r), fill=(7 if i<6 else 6) if not offset else 2)
-        return image
+                x, y = coord(u, lane)
+                color = ((1, 3, 2) if u < .43 else (5, 7, 6) if u < .72 else
+                         (warm, warm+2, warm+1))[lane+1]
+                if lane == 0:
+                    color = 2 if u < .43 else 5 if u < .72 else warm
+                draw.line((x,y-1,x,y+1) if lane == 0 else (x,y,x,y+1),fill=color)
+        for u in (.016, .34, .65, .984):
+            x, y = coord(u)
+            draw.ellipse((x-3,y-3,x+3,y+3),fill=2 if u<.5 else warm+1)
+        glint(.17, 7, -1, 1)
+        glint(.79, 9, 1, warm)
+        if mode == "wait":
+            # A pair of light seeds converges on the breathing central star.
+            for sign in (-1, 1):
+                for i in range(6):
+                    u = .53 + sign*(.21-.18*pulse+.011*i)
+                    x, y = coord(u)
+                    r = 3 if not i else 1
+                    draw.ellipse((x-r,y-r,x+r,y+r),fill=3 if sign<0 else 9)
+            glint(.53, 8+round(6*pulse), tint=1)
+        elif mode in {"tool", "write"}:
+            for offset, lane, tint in ([(0, 1, 8), (.5, -1, 1)] if mode == "tool" else [(0, 0, 1)]):
+                pos = ((t+offset)%1)*1.2-.08
+                for i in range(94):
+                    u = pos-i/(w-12)
+                    if .01 < u < .99:
+                        x, y = coord(u,lane)
+                        r = 3 if i<15 else 2 if i<43 else 1
+                        draw.line((x,y-r,x,y+r),fill=tint+(2 if i<28 else 1))
+                if .01 < pos < .99:
+                    glint(pos, 10 if mode=="tool" else 7, lane, tint)
+        elif mode in {"pause","error"}:
+            x,y = coord(.53)
+            draw.ellipse((x-13,y-13,x+13,y+13),fill=0,outline=warm,width=3)
+            if mode=="pause":
+                for dx in (-4,4):
+                    draw.line((x+dx,y-5,x+dx,y+5), fill=warm+1,width=3)
+            else:
+                draw.line((x,y-6,x,y+1),fill=warm,width=3)
+                draw.ellipse((x-2,y+4,x+2,y+7),fill=warm)
+        else:
+            glint(.53, 11, tint=1)
+        return im
 
-    frame().save(still, transparency=0)
-    frames = [frame(i/60) for i in range(60)]
-    frames[0].save(animation, save_all=True, append_images=frames[1:], duration=70,
-                   loop=0, transparency=0, disposal=2, optimize=False, palette=frames[0].getpalette())
+    frame('done').save(still, transparency=0)
+    for mode in ("pause","error"):
+        frame(mode).save(outputs[mode], transparency=0)
+    for mode, path, count, delay in (("wait", animation, 56, 70), ("tool", outputs["tool"], 64, 50),
+                                      ("write", outputs["write"], 72, 60)):
+        frames = [frame(mode, i/count) for i in range(count)]
+        frames[0].save(path, save_all=True, append_images=frames[1:], duration=delay,
+                       loop=0, transparency=0, disposal=2, optimize=False, palette=frames[0].getpalette())
 
 
 if __name__=='__main__':
@@ -198,7 +260,7 @@ if __name__=='__main__':
     mode=parser.add_mutually_exclusive_group()
     mode.add_argument('--masthead',action='store_true',help='Generate just the static header PNG')
     mode.add_argument('--static-frame',type=Path,help='Generate an animated galaxy and its matching PNG')
-    mode.add_argument('--starflow',type=Path,help='Generate a starflow GIF paired with this still PNG')
+    mode.add_argument('--starflow',type=Path,help='Generate Starflow phase artwork, using this path for the final PNG')
     args=parser.parse_args()
     for output in (args.output,args.static_frame,args.starflow):
         if output and output.exists():raise FileExistsError(output)

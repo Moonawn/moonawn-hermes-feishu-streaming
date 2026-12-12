@@ -14,7 +14,7 @@ class Theme:
 
 
 THEMES = {
-    "starflow": Theme("星流", "0,0,0", "66,95,115", "22,143,128", "✦"),
+    "starflow": Theme("心流", "0,0,0", "66,95,115", "22,143,128", "✦"),
     "horizon": Theme("地平晨光", "18,45,45", "242,245,231", "243,200,140", "✦"),
     "lunar": Theme("月相手札", "246,241,229", "68,62,52", "135,110,57", "☾"),
     "orrery": Theme("黄铜星仪", "34,43,49", "245,232,206", "227,189,123", "✧"),
@@ -35,13 +35,27 @@ def column(elements, weight=0):
             "vertical_align": "center", "elements": elements}
 
 
-def themed_header(style, title, art_key, badge, *, layout=3, session_tag=""):
+def starflow_art(header, *, terminal, waiting, animate, tool_running, has_body):
+    """Resolve a single image key, including older preferences without stage art."""
+    still = header.get("png", "")
+    if terminal:
+        return (header.get("error") or still) if terminal == "error" else still
+    if waiting:
+        return header.get("pause") or still
+    if not animate:
+        return still
+    stage = "tool" if tool_running else "write" if has_body else "gif"
+    return header.get(stage) or header.get("gif") or still
+
+
+def themed_header(style, title, art_key, badge, *, layout=4, session_tag=""):
     # Title is escaped by the renderer before reaching CardKit Markdown.
     theme = THEMES[style]
     label = {"tag": "markdown", "text_size": "notation",
              "content": f"<font color='cus-2'>{theme.mark}</font>" +
                         (f"  <font color='cus-1'>**{title}**</font>" if title else "")}
-    picture = {"tag": "img", "img_key": art_key, "alt": {"tag": "plain_text", "content": theme.label},
+    caption = "星流" if style == "starflow" and layout < 4 else theme.label
+    picture = {"tag": "img", "img_key": art_key, "alt": {"tag": "plain_text", "content": caption},
                "scale_type": "fit_horizontal", "transparent": True, "preview": False}
     # v1 is retained so replaying an existing receipt can reproduce its original card.
     modern = layout >= 2
@@ -51,7 +65,7 @@ def themed_header(style, title, art_key, badge, *, layout=3, session_tag=""):
     inline_title = bool(title) and not separate_title
     if style == "starflow":
         # Inherit the native light/dark card surface. The image is transparent.
-        label["content"] = f"**{title}**" if title else "星流"
+        label["content"] = f"**{title}**" if title else caption
         if session_tag:
             label["content"] += f"  <font color='grey'>#{session_tag}</font>"
     if not art_key:

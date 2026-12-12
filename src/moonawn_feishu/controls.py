@@ -131,6 +131,8 @@ class ControlService:
 
     async def set_header(self, source, choice, title=None):
         from .activity_asset import prepare_theme
+        if choice == "星流":  # original Chinese command alias
+            choice = "starflow"
         slug = next((s for s, label in STYLE_LABELS.items() if choice in (s, label)), None)
         if slug is None:
             return "可选卡头：" + "、".join(STYLE_LABELS.values())
@@ -140,11 +142,11 @@ class ControlService:
             if slug == "galaxy":
                 header = {}
             else:
-                png, gif = await prepare_theme(self.store, self.transport.wire, self.transport.binding, slug)
-                if not png or not gif:
+                images = await prepare_theme(self.store, self.transport.wire, self.transport.binding, slug)
+                if not images.get("png") or not images.get("gif"):
                     return "飞书暂未确认两份卡头素材，当前设置已保留。请稍后重试。"
                 old = self.header(source)
-                header = {"style": slug, "png": png, "gif": gif,
+                header = {"style": slug, **images,
                           "title": old.get("title", "") if title is None else "" if title == "-" else title}
             self.store.save_operation(self.topic_pref_key(source, "header"), header)
         return "已选「" + STYLE_LABELS[slug] + "」，从本话题下一条答复生效。"

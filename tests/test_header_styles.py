@@ -50,7 +50,31 @@ class HeaderTests(unittest.IsolatedAsyncioTestCase):
                                 ("metrics", {"eta": {"state": "finished"}})]:
                 self.assertEqual(images(render(replace(phase, **{attr: value}))), ["img_png"])
         self.assertEqual(len(signatures), len(THEMES))
-        self.assertEqual(self.wire.upload_image.await_count, 2 * len(THEMES))
+        self.assertEqual(self.wire.upload_image.await_count, 2 * len(THEMES) + 4)
+
+    async def test_starflow_cache_and_partial_assets_are_isolated(self):
+        import hashlib
+        def upload(data):
+            if data == (Path(__file__).parents[1] / "src/moonawn_feishu/art/starflow-tool.gif").read_bytes():
+                raise OSError("optional asset unavailable")
+            return "img_" + hashlib.sha256(data).hexdigest()[:8]
+        self.wire.upload_image.side_effect = upload
+        await self.controls.set_header(self.source, "星流", "夜航")
+        header = self.controls.header(self.source)
+        self.assertNotIn("tool", header)
+        self.assertEqual(header["style"], "starflow")
+        self.assertEqual(header["title"], "夜航")
+        self.assertEqual(len({header[key] for key in ("gif", "png", "write", "pause", "error")}), 5)
+        phase = Phase(Identity(self.route, "turn"), header=header,
+                      tools={"t": {"label": "terminal", "state": "running"}})
+        self.assertEqual(images(render(phase)), [header["gif"]])
+        self.wire.upload_image.side_effect = lambda data: "img_recovered"
+        await self.controls.set_header(self.source, "心流")
+        self.assertEqual(self.wire.upload_image.await_count, 7)
+        self.assertEqual(self.controls.header(self.source)["tool"], "img_recovered")
+        self.assertEqual(images(render(phase)), [header["gif"]])
+        await self.controls.set_header(self.source, "starflow")
+        self.assertEqual(self.wire.upload_image.await_count, 7)
 
     async def test_preferences_scoped_cache_failure_and_immutable_continuation(self):
         await self.controls.set_header(self.source, "atlas", "星图笔记")

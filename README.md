@@ -1,6 +1,6 @@
 <div align="center">
 
-# Hermes 飞书流式交互
+# Starflow 心流 · Hermes 飞书流式交互
 
 ### 看见进展，也看清答案。
 
@@ -16,13 +16,15 @@
 
 正文保持完整，执行过程按需展开。模型、Token、耗时和输出均速集中在底部；需要另一段上下文时，可以切换会话，也可以另开独立话题。
 
-**已发布版本为 `0.3.0rc9`，兼容目标为 Hermes 0.22.1。** 当前源码为 `0.3.0rc10.dev22` 开发预览，新增 Hermes 0.23.5 兼容；Agentloop、多会话与配置边界见 [交互设计说明](docs/interaction-design.md)。
+**已发布版本为 `0.3.0rc9`，兼容目标为 Hermes 0.22.1。** 当前源码为 `0.3.0rc10.dev23` 开发预览，新增 Hermes 0.23.5 兼容；Agentloop、多会话与配置边界见 [交互设计说明](docs/interaction-design.md)。
 
 ![Hermes 飞书流式交互：流式答复与独立会话](assets/cover.png)
 
-## 星流
+## 心流主题
 
-在当前话题发送 `/sessions style starflow`，或用 `/sessions style starflow 备货` 设置标题。运行时显示透明星轨，等你确认和任务结束时定格。展开 Agentloop 查看首段等待、产出时长、用量和工具记录。发送 `/sessions style galaxy` 恢复默认样式。
+在当前话题发送 `/sessions style starflow`，或用 `/sessions style starflow 备货` 设置标题。从旧版升级后重新选择一次，即可加载分阶段星轨。等待、调用工具和输出正文各有一段动效，等你确认或任务结束时定格。发送 `/sessions style galaxy` 恢复默认样式。
+
+底栏按可用宽度换行。展开 Agentloop 先看执行过程，再看首段等待、产出时长、精确用量和缓存。工具运行中和失败时直接显示摘要，成功后按需展开。
 
 [离线交互样卡](preview/starflow.html) 下载后用浏览器打开。样卡使用合成数据，分段阅读器、跨话题总览和对局示例仅用于设计验证。原生插件使用飞书话题和按段投递。
 

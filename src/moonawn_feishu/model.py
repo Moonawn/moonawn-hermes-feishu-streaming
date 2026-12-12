@@ -96,7 +96,7 @@ class Phase:
     archived: bool = False
     preview_retired: bool = False
     header: dict = field(default_factory=dict)
-    header_layout: int = 3
+    header_layout: int = 4
     # Only bounded ephemeral replay protection; final state is durably frozen.
     seen: OrderedDict = field(default_factory=OrderedDict, repr=False)
 

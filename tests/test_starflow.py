@@ -1,11 +1,17 @@
 """Native starflow view and synthetic timing boundaries."""
+import asyncio
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
-from moonawn_feishu.model import Identity, Phase, Route, digest
-from moonawn_feishu.render import render, body_text
-from moonawn_feishu.telemetry import TurnTelemetry, metric_lines
+from moonawn_feishu.engine import Engine
+from moonawn_feishu.fake_lark import FakeLark
+from moonawn_feishu.model import Event, Identity, Phase, Route, digest
+from moonawn_feishu.render import CARD_BYTES, render, body_text
+from moonawn_feishu.store import Store
+from moonawn_feishu.telemetry import TurnTelemetry, metric_lines, starflow_line
 
 
 class StarflowTests(unittest.TestCase):
@@ -28,7 +34,7 @@ class StarflowTests(unittest.TestCase):
         self.assertEqual(meter.snapshot(), data)
         self.assertEqual((data['first_body_s'], data['output_span_s']), (3.2, 4.8))
         card = render(self.phase(metrics=data, body='原始答案', terminal='final'))
-        text = json.dumps(card, ensure_ascii=False)
+        text = json.dumps(card, ensure_ascii=False).replace('\u00a0', ' ').replace('\u2060', '')
         self.assertIn('#'+digest(agent.session_id)[:6].upper(), text)
         self.assertNotIn(agent.session_id, text)
         self.assertIn('等首段 3.2s', text)
@@ -51,7 +57,7 @@ class StarflowTests(unittest.TestCase):
         elements = card['body']['elements']
         self.assertNotIn('background_style', elements[0])
         self.assertNotIn('stream_state', [e.get('element_id') for e in elements])
-        self.assertEqual(elements[-1]['elements'][0]['element_id'], 'usage_summary')
+        self.assertEqual(elements[-1]['elements'][-1]['element_id'], 'usage_summary')
         def expanded():
             rows = render(phase)['body']['elements'][-1]['elements']
             return next(r['expanded'] for r in rows if r.get('element_id') == 'loop_1')
@@ -62,3 +68,142 @@ class StarflowTests(unittest.TestCase):
     def test_no_untrusted_identifier_rendered(self):
         card = render(self.phase(metrics={'session_tag': 'raw-private-value'}))
         self.assertNotIn('raw-private-value', json.dumps(card))
+
+    def test_motion_transition_priority_and_static_preference(self):
+        p = self.phase()
+        p.header.update(tool='running', write='writing', pause='amber', error='coral')
+        def image():
+            return render(p)['body']['elements'][0]['columns'][1]['elements'][0]['img_key']
+        self.assertEqual(image(), 'live')
+        p.body = '已输出'
+        self.assertEqual(image(), 'writing')
+        p.tools['call'] = dict(label='terminal', state='running', iteration=1)
+        self.assertEqual(image(), 'running')
+        p.clarify_prompt = '请选择'
+        self.assertEqual(image(), 'amber')
+        p.clarify_prompt = ''
+        p.activity_motion = False
+        self.assertEqual(image(), 'still')
+        p.activity_motion = True
+        p.metrics['waiting'] = True
+        self.assertEqual(image(), 'amber')
+        p.terminal = 'error'
+        self.assertEqual(image(), 'coral')
+        p.terminal = 'final'
+        self.assertEqual(image(), 'still')
+        p.terminal = 'cancel'
+        self.assertEqual(image(), 'still')
+
+    def test_footer_one_line_equal_clock_precision_and_exact_breakdown(self):
+        p = self.phase(body='正文', terminal='final', metrics=dict(
+            elapsed=12, elapsed_s=12.29, iteration=2, first_body_s=12.11, output_span_s=.18,
+            usage=dict(input=34569, output=591, reasoning=348, cache_read=34176, cache_write=0),
+            model='deepseek-flash', output_rate=48.1, rate_basis='turn_elapsed',
+            api_calls=2, tools_started=1, tools_done=1, timeline=[
+                dict(iteration=1, model_elapsed=2.8, tools_started=1, tools_done=1),
+                dict(iteration=2, model_elapsed=1.1)]))
+        panel = render(p)['body']['elements'][-1]
+        title = panel['header']['title']['content'].replace('\u00a0', ' ')
+        self.assertNotIn('\n', title)
+        self.assertIn('12.3s · deepseek-flash · 35.2K Token · 命中 98.86% · 48.1 tok/s', title)
+        self.assertIn('Answer', panel['elements'][1]['content'])
+        raw = panel['elements'][-1]['content']
+        self.assertIn('含\u2060推\u2060理\u00a0348', raw)
+        self.assertIn('工\u2060具\u00a01/1', raw)
+        facts = raw.replace('\u00a0', ' ').replace('\u2060', '')
+        self.assertNotIn('98.86%', facts)
+        for field in ['等首段 12.1s', '产出 180ms', 'Token 35,160', '创建 0', '含推理 348', '非缓存输入 393']:
+            self.assertIn(field, facts)
+        p.header['footer'] = 'compact'
+        slim = render(p)['body']['elements'][-1]
+        self.assertNotIn('deepseek-flash', slim['header']['title']['content'])
+        self.assertIn('命中\u00a098.86%', slim['elements'][-1]['content'].replace('\u2060', ''))
+        self.assertIn('deepseek-flash', slim['elements'][-1]['content'])
+
+    def test_unavailable_counters_and_long_model(self):
+        model = 'provider/long-public-example-model-name-v7'
+        p = self.phase(metrics={'model': model, 'elapsed_s': 59.98})
+        title = starflow_line(p.metrics).replace('\u00a0', ' ')
+        self.assertIn('1m00.0s', title)
+        self.assertIn('命中 —', title)
+        self.assertNotIn(model, title)
+        self.assertIn(model, render(p)['body']['elements'][-1]['elements'][-1]['content'])
+        self.assertNotIn('100%', starflow_line({'usage': {'input': 0, 'output': 1, 'cache_read': 0}}))
+
+    def test_legacy_starflow_receipt_retains_its_presentation(self):
+        p = self.phase(header_layout=3, body='已输出', metrics={'iteration': 1, 'elapsed': 12})
+        old = render(Phase.decode(p.encode()))
+        self.assertEqual(old['config']['streaming_config']['print_strategy'], 'fast')
+        panel = old['body']['elements'][-1]
+        self.assertIn('\n', panel['header']['title']['content'])
+        self.assertEqual(panel['elements'][0]['element_id'], 'usage_summary')
+
+    def test_hundred_round_budget_preserves_failure_and_answer(self):
+        p = self.phase()
+        for i in range(1, 121):
+            p.apply(Event(p.identity, str(i), i, 'tool', 'read_file', tool_id=str(i),
+                          tool_state='failed' if i == 2 else 'done',
+                          data={'iteration': i, 'elapsed': 1.5, 'preview': 'sample ' + str(i)}))
+        p.metrics = {'iteration': 120, 'tools_started': 120, 'tools_done': 120}
+        p.apply(Event(p.identity, 'final', 121, 'final', '完整内容。' * 650 + ' END'))
+        card = render(p)
+        self.assertEqual(body_text(card), p.body)
+        self.assertLessEqual(len(json.dumps(card, ensure_ascii=False).encode()), CARD_BYTES)
+        rows = card['body']['elements'][-1]['elements']
+        self.assertLessEqual(len(rows), 10)
+        self.assertIn('sample 2', json.dumps(rows, ensure_ascii=False))
+        self.assertIn('显示最近 5 轮', json.dumps(rows, ensure_ascii=False))
+
+
+class StarflowDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_two_threads_keep_their_own_long_and_short_finals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / 'offline.db')
+            try:
+                fake = FakeLark()
+                engine = Engine(store, fake)
+                async def run(thread, text):
+                    identity = Identity(Route('app', 'bot', 'profile', 'chat', thread), 'same-turn')
+                    header = dict(style='starflow', title=thread, gif='wait', png='done', write='write')
+                    phase = engine.accept(Event(identity, 'begin', 0, 'begin', data={'header': header}))
+                    engine.accept(Event(identity, 'body', 1, 'snapshot', text[:30]))
+                    await engine.sync(identity.key)
+                    await asyncio.sleep(0)
+                    engine.accept(Event(identity, 'answer', 2, 'final', text))
+                    await engine.sync(identity.key)
+                    self.assertTrue(engine.confirmed(identity, text))
+                    return phase
+                long = ('长段落\n' * 9000) + '末尾校验'
+                a, b = await asyncio.gather(run('A', long), run('B', '短答复'))
+                self.assertNotEqual(a.card_id, b.card_id)
+                self.assertEqual(a.mode, 'text')
+                self.assertTrue(all(msg['route'].thread == 'A' for msg in fake.messages.values()))
+                self.assertEqual(''.join(msg['text'] for msg in fake.messages.values()), long)
+                self.assertEqual(body_text(fake.cards[b.card_id]['card']), '短答复')
+                self.assertEqual(b.seal, 'closed')
+            finally:
+                store.close()
+
+    async def test_incremental_delivery_and_final_override_on_original_card(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / 'offline.db')
+            try:
+                fake = FakeLark()
+                engine = Engine(store, fake)
+                identity = Identity(Route('app', 'bot', 'profile', 'chat', 'topic'), 'turn')
+                p = engine.accept(Event(identity, 'begin', 0, 'begin',
+                                        data={'header': dict(style='starflow', png='still', gif='flow')}))
+                for seq, body in enumerate(('一', '一段', '一段完整预览'), 1):
+                    engine.accept(Event(identity, str(seq), seq, 'snapshot', body))
+                    await engine.sync(identity.key)
+                self.assertEqual(fake.counts['update_body'], 2)
+                config = fake.cards[p.card_id]['card']['config']
+                self.assertEqual(config['streaming_config']['print_strategy'], 'delay')
+                engine.accept(Event(identity, 'final', 4, 'final', '短终稿'))
+                await engine.sync(identity.key)
+                self.assertTrue(engine.confirmed(identity, '短终稿'))
+                self.assertEqual(p.seal, 'closed')
+                self.assertEqual(fake.counts['create'], 1)
+                self.assertEqual(body_text(fake.cards[p.card_id]['card']), '短终稿')
+            finally:
+                store.close()

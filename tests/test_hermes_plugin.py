@@ -211,6 +211,17 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         # or producer callbacks may assume that constructor runs on the main loop.
         return await asyncio.to_thread(ManagedConsumer, self.adapter, "chat")
 
+    async def test_only_public_content_starts_visible_output_clock(self):
+        consumer = await self.consumer()
+        consumer.on_delta("<think>private sample")
+        consumer._drain_mailbox()
+        self.assertIsNone(consumer.telemetry.first_body)
+        consumer.on_delta("</think>\n公开内容")
+        consumer._drain_mailbox()
+        self.assertIsNotNone(consumer.telemetry.first_body)
+        self.assertNotIn("private sample", consumer.session.phase.body)
+        await consumer.session.commit("公开内容")
+
     async def test_host_completion_uses_transformed_final_not_preview(self):
         module, turns, _ = self.hooks()
         consumer = await self.consumer()

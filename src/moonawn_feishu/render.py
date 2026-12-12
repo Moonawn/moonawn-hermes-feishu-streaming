@@ -6,10 +6,11 @@ from html import escape
 from copy import deepcopy
 import re
 import math
-from .headers import THEMES, colors, themed_header
+from .headers import THEMES, colors, starflow_art, themed_header
 from .tool_display import redact_paths
 from .model import Phase, digest
-from .telemetry import TIMELINE_LIMIT, cache_hit, metric_lines, output_speed, remaining_time_detail, safe_model_name
+from .telemetry import (TIMELINE_LIMIT, cache_hit, metric_lines, output_speed, remaining_time_detail,
+                        safe_model_name, starflow_line, starflow_model)
 
 CARD_BYTES = 24_000  # Conservative project budget, not an asserted Feishu API limit.
 LIVE_TAIL_CHARS = 1200
@@ -339,7 +340,17 @@ def tool_rows(tools, terminal, *, summary_in_header=False, show_round=False):
     return rows
 
 
-def usage_panel(metrics, *, minimal=False):
+def _counter_group(part):
+    """Prevent CJK labels breaking mid-word before a short value. Metadata only."""
+    label, space, value = part.partition(" ")
+    if not space or len(part) > 16:
+        return part
+    if label in {"工具", "含推理", "非缓存输入"}:
+        label = "\u2060".join(label)
+    return label + "\u00a0" + value
+
+
+def usage_panel(metrics, *, minimal=False, flow=False):
     """The parent disclosure exposes every reported counter in one place."""
     usage = metrics.get("usage")
     missing = "未回报" if metrics.get("eta", {}).get("state") == "finished" else "待回报"
@@ -347,11 +358,23 @@ def usage_panel(metrics, *, minimal=False):
 
     def add(label, parts):
         if parts:
+            if flow:
+                parts = [_counter_group(part) for part in parts]
             lines.append(f"**{label}**  <font color='grey'>{literal(' · '.join(parts))}</font>")
 
+    timing, calls = [], []
     if "first_body_s" in metrics:
-        add("时间", ["等首段 " + short_elapsed(metrics["first_body_s"]),
-                    "产出 " + short_elapsed(metrics.get("output_span_s"))])
+        timing = ["等首段 " + short_elapsed(metrics["first_body_s"]),
+                  "产出 " + short_elapsed(metrics.get("output_span_s"))]
+    if metrics.get("api_calls") is not None:
+        calls.append(f"API {metrics['api_calls']}" + ("" if flow else " 次"))
+    if metrics.get("tools_done") is not None and metrics.get("tools_started") is not None:
+        prefix = "工具" if flow else "工具回传"
+        calls.append(f"{prefix} {metrics['tools_done']}/{metrics['tools_started']}")
+    if flow:
+        add("时间" if timing else "调用", timing + calls)
+    else:
+        add("时间", timing)
     if isinstance(usage, dict):
         counts = {k: v for k, v in usage.items() if type(v) is int and v >= 0}
 
@@ -359,9 +382,12 @@ def usage_panel(metrics, *, minimal=False):
             return f"{counts[key]:,}" if key in counts else missing
 
         totals = [f"输入 {tokens('input')}", f"输出 {tokens('output')}"]
+        total_label = "Token" if flow else "用量"
+        if flow and {"input", "output"} <= counts.keys():
+            total_label += f" {counts['input'] + counts['output']:,}"
         if "reasoning" in counts:
             totals.append(f"含推理 {counts['reasoning']:,}")
-        add("用量", totals)
+        add(total_label, totals)
         cache = [f"读取 {tokens('cache_read')}"]
         if {"input", "cache_read", "cache_write"} <= counts.keys():
             uncached = counts["input"] - counts["cache_read"] - counts["cache_write"]
@@ -371,7 +397,9 @@ def usage_panel(metrics, *, minimal=False):
         hit = missing
         if {"input", "cache_read"} <= counts.keys():
             hit = cache_hit(counts) or ("不可计算（输入为 0）" if counts["input"] == 0 else "不可计算")
-        add("缓存", [*cache, f"命中 {hit}"])
+        if not flow or minimal or cache_hit(usage) is None:
+            cache.append(f"命中 {hit}")
+        add("缓存", cache)
     else:
         add("用量", [missing])
         add("缓存", [f"命中 {missing}"])
@@ -381,13 +409,12 @@ def usage_panel(metrics, *, minimal=False):
         speed = output_speed(metrics) or ("不可计算" if isinstance(usage, dict) and "output" in usage else missing)
         add("执行", [f"模型 {model}", f"输出均速 {speed}"])
 
-    calls = []
-    if metrics.get("api_calls") is not None:
-        calls.append(f"API {metrics['api_calls']} 次")
-    if metrics.get("tools_done") is not None and metrics.get("tools_started") is not None:
-        calls.append(f"工具回传 {metrics['tools_done']}/{metrics['tools_started']}")
-    add("调用", calls)
+    if not flow:
+        add("调用", calls)
     request = []
+    model = safe_model_name(metrics.get("model"))
+    if flow and not minimal and model and model != starflow_model(metrics):
+        request.append("模型 " + model)
     context = metrics.get("request_context")
     if isinstance(context, dict) and isinstance(context.get("input"), int) and isinstance(context.get("limit"), int) and context["limit"] > 0:
         used, limit = context["input"], context["limit"]
@@ -404,6 +431,7 @@ def activity_rows(phase, metrics):
     Collapsing alone is not a size limit: old rounds never enter the client DOM.
     Model intervals are callback boundaries, not private reasoning transcripts.
     """
+    flow = phase.header.get("style") == "starflow" and phase.header_layout >= 4
     groups = {}
     retained = [tool for key, tool in phase.tools.items() if key != "approval"][-ACTIVITY_VISIBLE_TOOLS:]
     for tool in retained:
@@ -455,6 +483,8 @@ def activity_rows(phase, metrics):
         else:
             if iteration == current and (phase.terminal or wait):
                 end = wait or status
+                if flow and phase.terminal == "final" and phase.mode == "card":
+                    end = "Answer"
             elif step and step.get("model_active"):
                 end = "生成中"
             elif step and step.get("ended"):
@@ -478,9 +508,9 @@ def activity_rows(phase, metrics):
     if count > shown or phase.tool_count_capped:
         lead = "至少" if phase.tool_count_capped else "已记录"
         rows.append(md(f"<font color='grey'>{lead} {count} 次调用 · 保留 {shown} 项摘要</font>"))
-    usage = usage_panel(metrics, minimal=phase.compact_footer)
+    usage = usage_panel(metrics, minimal=phase.compact_footer, flow=flow)
     divider = [{"tag": "hr"}] if rows else []
-    if phase.header.get("style") == "starflow":
+    if phase.header.get("style") == "starflow" and not flow:
         return [usage, *divider, *rows]
     return [*rows, *divider, usage]
 
@@ -525,12 +555,14 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
     metrics = dict(phase.metrics or {})
     status, tag_color, detail = stage_display(phase)
     waiting = bool(phase.clarify_prompt or phase.status == "waiting" or metrics.get("waiting"))
+    tool_running = status == "调用中"
     if phase.identity.phase:
         status = f"补充答复 {phase.identity.phase} · {status}"
 
     style = phase.header.get("style", "galaxy")
     themed = style in THEMES
     starflow = style == "starflow"
+    flow = starflow and phase.header_layout >= 4
     short_reply = (phase.terminal == "final" and phase.mode == "card" and 0 < len(phase.body) <= 60
                    and "\n" not in phase.body and metrics.get("elapsed", 0) <= 8
                    and not phase.tool_count and not phase.tools and not phase.identity.phase
@@ -561,6 +593,12 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
         if not isinstance(session_tag, str) or not re.fullmatch(r"[A-F0-9]{6}", session_tag):
             session_tag = ""
         if starflow:
+            if flow:
+                art = starflow_art(phase.header, terminal=phase.terminal, waiting=waiting, animate=animate,
+                                   tool_running=tool_running, has_body=bool(phase.body))
+                if not tool_running:
+                    detail = ""  # avoid repeating the header above an empty answer
+                status = status.replace("答复完成", "已完成").replace("待首字", "生成中")
             shade = "green" if phase.terminal == "final" else "grey" if tag_color == "neutral" else tag_color
             badge["content"] = f"<font color='{shade}'>{literal(status)}</font>"
         elements[0] = themed_header(style, literal(phase.header.get("title", "")), art, badge,
@@ -592,13 +630,16 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
         metrics["eta"] = {**metrics.get("eta", {}), "state": "finished"}
     # The summary IS the disclosure header: one footer line, no second panel.
     compact = bool(phase.identity.route.thread)
-    line = metric_lines(metrics, compact=compact, minimal=phase.compact_footer, starflow=starflow)[0]
+    line = (starflow_line(metrics, minimal=phase.compact_footer) if flow else
+            metric_lines(metrics, compact=compact, minimal=phase.compact_footer, starflow=starflow)[0])
     content = literal(line)
     loop = str(metrics["iteration"]) if metrics.get("iteration") else "—" if compact else "待启动"
     title = f"**Agentloop {loop}**<font color='grey'> · {content}</font>"
     rows = activity_rows(phase, metrics)
     elements.append({"tag": "hr", "element_id": "metrics_rule"})
     elements.append(disclosure(title, rows, element_id="metrics"))
+    if flow:
+        elements[-1]["header"]["padding"] = "2px 0px 2px 0px"
     if phase.terminal == "final" and phase.mode == "card" and not starflow:
         elements[-1]["header"]["title"]["content"] = "✓ " + title
     doc = {"schema": "2.0", "config": {"update_multi": True, "streaming_mode": phase.seal != "closed" and phase.typing,
@@ -606,6 +647,11 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                                          "streaming_config": {"print_frequency_ms": {"default": 50},
                                                               "print_step": {"default": 2}, "print_strategy": "fast"}},
            "body": {"direction": "vertical", "padding": "12px 12px 10px 12px" if compact else "16px 16px 12px 16px", "vertical_spacing": "4px" if short_reply else "10px", "elements": elements}}
+    if flow:
+        doc["body"]["vertical_spacing"] = "4px" if short_reply else "6px"
+        if phase.typing:
+            doc["config"]["streaming_config"] = {"print_frequency_ms": {"default": 40},
+                                                  "print_step": {"default": 2}, "print_strategy": "delay"}
     if not short_reply and not starflow:
         doc["config"]["style"] = {"color": {
             "cus-0": {"light_mode": "rgba(29,59,53,1)", "dark_mode": "rgba(34,64,58,1)"},
