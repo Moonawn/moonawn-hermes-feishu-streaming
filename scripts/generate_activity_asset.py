@@ -186,7 +186,8 @@ def generate_starflow(animation, still):
             for i in range(-r, r+1):
                 half = round(1.45*r*(1-(abs(i)/r)**.5)**2)
                 draw.line((x-half, y+i, x+half, y+i), fill=tint+1 if abs(i) < r*.7 else tint)
-            draw.ellipse((x-3,y-3,x+3,y+3),fill=tint+2)
+            core = min(3, (r+1)//2)
+            draw.ellipse((x-core,y-core,x+core,y+core),fill=tint+2)
 
         # Detached dust, then three woven filaments in cool and warm ink.
         for u, offset, seed in dust:
@@ -221,16 +222,25 @@ def generate_starflow(animation, still):
                     draw.ellipse((x-r,y-r,x+r,y+r),fill=3 if sign<0 else 9)
             glint(.53, 8+round(6*pulse), tint=1)
         elif mode in {"tool", "write"}:
+            # Two lights hand off during tools. A single light follows the
+            # writing line. Ramp the tips at the edges rather than clipping
+            # a full-size star on the first or last frame.
             for offset, lane, tint in ([(0, 1, 8), (.5, -1, 1)] if mode == "tool" else [(0, 0, 1)]):
-                pos = ((t+offset)%1)*1.2-.08
-                for i in range(94):
+                pos = ((t+offset+.17)%1)*1.12
+                length = 102 if mode == "tool" else 84
+                for i in range(length):
                     u = pos-i/(w-12)
                     if .01 < u < .99:
                         x, y = coord(u,lane)
-                        r = 3 if i<15 else 2 if i<43 else 1
-                        draw.line((x,y-r,x,y+r),fill=tint+(2 if i<28 else 1))
+                        strength = min(1,(u-.01)*15,(.99-u)*15) * (1-i/length)**1.4
+                        r = round(3.4*strength)
+                        if r or i%3 == 0:
+                            draw.line((x,y-r,x,y+r),fill=tint+(2 if strength>.56 else 1))
                 if .01 < pos < .99:
-                    glint(pos, 10 if mode=="tool" else 7, lane, tint)
+                    scale = min(1,(pos-.01)*11,(.99-pos)*11)
+                    radius = (10 if mode=="tool" else 8) * scale**2*(3-2*scale)
+                    if radius >= 1:
+                        glint(pos, round(radius), lane, tint)
         elif mode in {"pause","error"}:
             x,y = coord(.53)
             draw.ellipse((x-13,y-13,x+13,y+13),fill=0,outline=warm,width=3)
@@ -247,8 +257,8 @@ def generate_starflow(animation, still):
     frame('done').save(still, transparency=0)
     for mode in ("pause","error"):
         frame(mode).save(outputs[mode], transparency=0)
-    for mode, path, count, delay in (("wait", animation, 56, 70), ("tool", outputs["tool"], 64, 50),
-                                      ("write", outputs["write"], 72, 60)):
+    for mode, path, count, delay in (("wait", animation, 98, 40), ("tool", outputs["tool"], 80, 40),
+                                      ("write", outputs["write"], 108, 40)):
         frames = [frame(mode, i/count) for i in range(count)]
         frames[0].save(path, save_all=True, append_images=frames[1:], duration=delay,
                        loop=0, transparency=0, disposal=2, optimize=False, palette=frames[0].getpalette())

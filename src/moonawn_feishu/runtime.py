@@ -135,9 +135,11 @@ class ReplySession:
         return self.runtime.engine.phases[self.identity.key]
 
     def emit(self, kind, text="", **kwargs):
-        seq = self.phase.seq + 1
+        current = self.phase
+        seq = current.seq + 1
+        first_public = kind == "snapshot" and current.native_flow and current.typing and not current.body.strip()
         phase = self.runtime.engine.accept(Event(self.identity, f"{kind}:{seq}", seq, kind, text, **kwargs))
-        self.queue.schedule(terminal=bool(phase.terminal))
+        self.queue.schedule(terminal=bool(phase.terminal), immediate=first_public and bool(phase.body.strip()))
         return phase
 
     async def commit(self, text, *, failed=False):

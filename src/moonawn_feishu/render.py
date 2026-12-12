@@ -274,9 +274,9 @@ def md(content):
     return {"tag": "markdown", "content": content, "text_size": "notation"}
 
 
-def disclosure(title, elements, *, element_id, expanded=False):
+def disclosure(title, elements, *, element_id, expanded=False, indent=True):
     is_round = element_id.startswith("loop_") and element_id != "loop_usage"
-    if is_round and elements:
+    if is_round and elements and indent:
         # Supported native column container; host owns fonts and theme colors.
         elements = [{"tag": "column_set", "flex_mode": "none", "horizontal_spacing": "0px",
                      "padding": "0px 0px 4px 20px",
@@ -350,17 +350,19 @@ def _counter_group(part):
     return label + "\u00a0" + value
 
 
-def usage_panel(metrics, *, minimal=False, flow=False):
-    """The parent disclosure exposes every reported counter in one place."""
+def usage_panel(metrics, *, minimal=False, flow=False, layered=False):
+    """Split the scan line from secondary counters for the native Starflow disclosure."""
     usage = metrics.get("usage")
     missing = "未回报" if metrics.get("eta", {}).get("state") == "finished" else "待回报"
-    lines = []
+    lines, overview = [], []
+    totals_title = ""
 
     def add(label, parts):
         if parts:
             if flow:
                 parts = [_counter_group(part) for part in parts]
-            lines.append(f"**{label}**  <font color='grey'>{literal(' · '.join(parts))}</font>")
+            gap = "　" if layered else "  "
+            lines.append(f"**{label}**{gap}<font color='grey'>{literal(' · '.join(parts))}</font>")
 
     timing, calls = [], []
     if "first_body_s" in metrics:
@@ -368,10 +370,18 @@ def usage_panel(metrics, *, minimal=False, flow=False):
                   "产出 " + short_elapsed(metrics.get("output_span_s"))]
     if metrics.get("api_calls") is not None:
         calls.append(f"API {metrics['api_calls']}" + ("" if flow else " 次"))
-    if metrics.get("tools_done") is not None and metrics.get("tools_started") is not None:
+    if (metrics.get("tools_done") is not None and metrics.get("tools_started") is not None
+            and (not layered or metrics["tools_started"])):
         prefix = "工具" if flow else "工具回传"
         calls.append(f"{prefix} {metrics['tools_done']}/{metrics['tools_started']}")
-    if flow:
+    if layered:
+        if timing:
+            add("时间", timing)
+        elif calls:
+            add("调用", calls)
+            calls = []
+        overview, lines = lines, []
+    elif flow:
         add("时间" if timing else "调用", timing + calls)
     else:
         add("时间", timing)
@@ -385,6 +395,11 @@ def usage_panel(metrics, *, minimal=False, flow=False):
         total_label = "Token" if flow else "用量"
         if flow and {"input", "output"} <= counts.keys():
             total_label += f" {counts['input'] + counts['output']:,}"
+        if layered and {"input", "output"} <= counts.keys():
+            totals_title = f"**用量**　{counts['input'] + counts['output']:,}\u00a0Token"
+            totals_title += "<font color='grey'> · " + " · ".join(map(_counter_group, totals)) + "</font>"
+            totals = []
+            total_label = "输出"
         if "reasoning" in counts:
             totals.append(f"含推理 {counts['reasoning']:,}")
         add(total_label, totals)
@@ -400,16 +415,17 @@ def usage_panel(metrics, *, minimal=False, flow=False):
         if not flow or minimal or cache_hit(usage) is None:
             cache.append(f"命中 {hit}")
         add("缓存", cache)
-    else:
+    elif not layered:
         add("用量", [missing])
         add("缓存", [f"命中 {missing}"])
 
     if minimal:
         model = safe_model_name(metrics.get("model")) or missing
         speed = output_speed(metrics) or ("不可计算" if isinstance(usage, dict) and "output" in usage else missing)
-        add("执行", [f"模型 {model}", f"输出均速 {speed}"])
+        if not layered or model != missing or output_speed(metrics):
+            add("执行", [f"模型 {model}", f"输出均速 {speed}"])
 
-    if not flow:
+    if not flow or layered:
         add("调用", calls)
     request = []
     model = safe_model_name(metrics.get("model"))
@@ -422,6 +438,19 @@ def usage_panel(metrics, *, minimal=False, flow=False):
     if metrics.get("reasoning_effort"):
         request.append(f"推理强度 {metrics['reasoning_effort']}")
     add("请求", request)
+    if layered:
+        result = [md(row) for row in overview]
+        if lines:
+            detail = {**md("\n".join(lines)), "element_id": "usage_summary"}
+            if totals_title:
+                panel = disclosure(totals_title, [detail], element_id="loop_usage")
+                panel["header"]["padding"] = "2px 0px 2px 0px"
+                result.append(panel)
+            else:
+                result.append(detail)
+        elif totals_title:
+            result.append(md(totals_title))
+        return result
     return {**md("\n".join(lines)), "element_id": "usage_summary"}
 
 
@@ -463,6 +492,8 @@ def activity_rows(phase, metrics):
         step = observations.get(iteration)
         number = f"{iteration:02d}" if iteration else "—"
         model = f"Think {literal(short_elapsed(step.get('model_elapsed')))}" if step else "Think 未记录"
+        if phase.native_flow and (not step or step.get("model_elapsed") is None):
+            model = "Think"
         total = max(len(tools), step.get("tools_started", 0) if step else 0)
         details = tool_rows(tools, phase.terminal, summary_in_header=total == 1)
         shown += len(tools)
@@ -492,22 +523,32 @@ def activity_rows(phase, metrics):
             else:
                 end = "阶段待回报"
         title = f"<font color='grey'>{number}  {model}  →</font>  {end}"
+        if phase.native_flow:
+            title = f"<font color='grey'>{number}　{model}　→　</font>{end}"
         if total > len(tools):
             details.append(md(f"保留 {len(tools)} / {total} 项摘要"))
         expanded = ((phase.header.get("style") != "starflow" and
                      (current <= TIMELINE_LIMIT or iteration == current))
                     or any(t["state"] in {"failed", "running"} for t in tools))
-        rows.append(disclosure(title, details, element_id=f"loop_{iteration}", expanded=expanded) if details else md(title))
+        # The native element endpoint rejects padding on a nested column_set.
+        # Tool previews already have their own hanging arrow.
+        rows.append(disclosure(title, details, element_id=f"loop_{iteration}", expanded=expanded,
+                               indent=not phase.native_flow) if details else md(title))
     if notable:
         old_failures = sum(t['state'] == 'failed' for t in notable)
         failures = f" · {old_failures} 失败" if old_failures else ''
         rows.append(disclosure(f"较早关键调用 {len(notable)} 项{failures}", tool_rows(notable, phase.terminal, show_round=True),
-                               element_id="loop_important"))
+                               element_id="loop_important", indent=not phase.native_flow))
         shown += len(notable)
     count = max(phase.tool_count - ("approval" in phase.tools), metrics.get("tools_started") or 0)
     if count > shown or phase.tool_count_capped:
         lead = "至少" if phase.tool_count_capped else "已记录"
         rows.append(md(f"<font color='grey'>{lead} {count} 次调用 · 保留 {shown} 项摘要</font>"))
+    if phase.native_flow:
+        facts = usage_panel(metrics, minimal=phase.compact_footer, flow=True, layered=True)
+        if not rows and not facts:
+            return [md("<font color='grey'>等待首轮回传</font>")]
+        return [*rows, *([{"tag": "hr"}] if facts and rows else []), *facts]
     usage = usage_panel(metrics, minimal=phase.compact_footer, flow=flow)
     divider = [{"tag": "hr"}] if rows else []
     if phase.header.get("style") == "starflow" and not flow:
@@ -598,6 +639,11 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                                    tool_running=tool_running, has_body=bool(phase.body))
                 if not tool_running:
                     detail = ""  # avoid repeating the header above an empty answer
+                elif phase.native_flow:
+                    name = detail.partition(" · ")[2]
+                    status = status.replace("调用中", name + " 运行中" if len(name) <= 12 and "、" not in name
+                                            else detail.partition(" · ")[0])
+                    detail = ""
                 status = status.replace("答复完成", "已完成").replace("待首字", "生成中")
             shade = "green" if phase.terminal == "final" else "grey" if tag_color == "neutral" else tag_color
             badge["content"] = f"<font color='{shade}'>{literal(status)}</font>"
@@ -630,11 +676,13 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
         metrics["eta"] = {**metrics.get("eta", {}), "state": "finished"}
     # The summary IS the disclosure header: one footer line, no second panel.
     compact = bool(phase.identity.route.thread)
-    line = (starflow_line(metrics, minimal=phase.compact_footer) if flow else
+    line = (starflow_line(metrics, minimal=phase.compact_footer, reported_only=phase.native_flow,
+                          show_rate=bool(phase.body) and not tool_running) if flow else
             metric_lines(metrics, compact=compact, minimal=phase.compact_footer, starflow=starflow)[0])
     content = literal(line)
     loop = str(metrics["iteration"]) if metrics.get("iteration") else "—" if compact else "待启动"
-    title = f"**Agentloop {loop}**<font color='grey'> · {content}</font>"
+    number = "" if phase.native_flow and not metrics.get("iteration") else f" {loop}"
+    title = f"**Agentloop{number}**" + (f"<font color='grey'> · {content}</font>" if line else "")
     rows = activity_rows(phase, metrics)
     elements.append({"tag": "hr", "element_id": "metrics_rule"})
     elements.append(disclosure(title, rows, element_id="metrics"))
@@ -696,6 +744,22 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
 
 def body_text(card: dict) -> str:
     return next((e["content"] for e in card.get("body", {}).get("elements", []) if e.get("element_id") == "answer"), "")
+
+
+def opening_phrase(text):
+    """Use an intact first phrase for bursty prose. Never slice Markdown or a code point cluster."""
+    match = re.match(r"[A-Za-z0-9\u3400-\u9fff \u3000、（）《》]{3,23}?[。！？，：；,!?]", text)
+    if not match:
+        match = re.match(r"[\u3400-\u9fff]{10}(?=[\u3400-\u9fff])", text)
+    return match[0].rstrip() if match else ""
+
+
+def flow_frame_hash(card):
+    """Only the answer and the last disclosure are independently replaceable."""
+    elements = card["body"]["elements"]
+    if elements[-1].get("element_id") != "metrics":
+        return ""
+    return structure_fingerprint({**card, "body": {**card["body"], "elements": elements[:-1]}})
 
 
 def feishu_markdown_projection(text: str) -> str:

@@ -288,7 +288,7 @@ def starflow_model(metrics):
     return model if len(model) <= 22 else model[:12] + "…" + model[-8:]
 
 
-def starflow_line(metrics, *, minimal=False):
+def starflow_line(metrics, *, minimal=False, reported_only=False, show_rate=True):
     """One soft-wrapping line. Keep each quantity and unit together on narrow clients."""
     seconds = metrics.get("elapsed_s", metrics.get("elapsed"))
     elapsed = "—"
@@ -309,6 +309,11 @@ def starflow_line(metrics, *, minimal=False):
         hit = hit.replace(".00%", "%") if hit else "—"
         fields.insert(1, starflow_model(metrics))
         fields.extend([f"命中 {hit}", output_speed(metrics) or "— tok/s"])
+    if reported_only:
+        if not minimal:
+            rate = output_speed(metrics) if show_rate else None
+            fields[-1] = f"均速 {rate}" if rate else ""
+        fields = [field for field in fields if field and "—" not in field]
     return " · ".join(field.replace(" ", "\u00a0") for field in fields)
 
 

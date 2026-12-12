@@ -96,9 +96,13 @@ class Phase:
     archived: bool = False
     preview_retired: bool = False
     header: dict = field(default_factory=dict)
-    header_layout: int = 4
+    header_layout: int = 5
     # Only bounded ephemeral replay protection; final state is durably frozen.
     seen: OrderedDict = field(default_factory=OrderedDict, repr=False)
+
+    @property
+    def native_flow(self) -> bool:
+        return self.header_layout >= 5 and self.header.get("style") == "starflow"
 
     @property
     def compact_footer(self) -> bool:

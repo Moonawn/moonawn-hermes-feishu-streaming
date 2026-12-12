@@ -8,7 +8,7 @@ from dataclasses import replace
 
 from .model import Conflict, Event, Identity, Phase, Route, digest
 from .render import (CardBudgetExceeded, body_text, chunks, feishu_markdown_projection, fingerprint,
-                     public_snapshot, render, structure_fingerprint)
+                     flow_frame_hash, opening_phrase, public_snapshot, render, structure_fingerprint)
 from .store import Store
 from .diagnostics import measure, observe
 from .trace import trace_scope, current_trace
@@ -21,6 +21,8 @@ class Engine:
         self.phases = {p.identity.key: p for p in store.all()}
         self._locks = {}
         self._live_previews = set()  # creation ACKs observed by this process only
+        self._flow_frames = {}  # last acknowledged native preview, never inferred on recovery
+        self._panel_rejected = set()
         self.ripple_key = ripple_key
         self.masthead_key = masthead_key
         self.galaxy_key = galaxy_key
@@ -140,6 +142,9 @@ class Engine:
                 self.store.save(p)
                 raise
             finally:
+                if p.terminal or p.delivery != "pending" or p.mode != "card":
+                    self._flow_frames.pop(key, None)
+                    self._panel_rejected.discard(key)
                 self.store.save(p)
                 trace = current_trace()
                 if trace:
@@ -205,6 +210,32 @@ class Engine:
             self.store.save(p)
             await self._text(p)
             return
+        live = (p.native_flow and not terminal_frame and p.typing and p.seal == "open"
+                and p.delivery == "pending" and hasattr(self.transport, "update_body"))
+        previous, panel_at = self._flow_frames.get(p.identity.key, (None, 0)) if live else (None, 0)
+        panel_only = False
+        opening = None
+        deferred_panel = None
+        if live:
+            elements = card["body"]["elements"]
+            text = body_text(card)
+            if (previous and flow_frame_hash(card) == flow_frame_hash(previous)
+                    and elements[-1].get("element_id") == "metrics"):
+                before = body_text(previous)
+                if before == text and p.identity.key not in self._panel_rejected:
+                    panel_only = hasattr(self.transport, "update_metrics")
+                elif text != before and text.startswith(before):
+                    # Changing elapsed time must not turn an append into a card
+                    # replacement. Catch up on idle, or every 5s on a long stream.
+                    deferred_panel = elements[-1]
+                    elements[-1] = previous["body"]["elements"][-1]
+            elif (text and (not p.card_id or (previous and not body_text(previous)))
+                  and not p.clarify_prompt and not p.metrics.get("waiting")
+                  and not any(e.get("element_id") == "long_preview_notice" for e in elements)):
+                # A blank markdown component is a valid anchor for formatted
+                # openings. Never cut a heading, link, fence or grapheme in half.
+                opening = opening_phrase(text) if len(text) >= 32 else text
+                next(e for e in elements if e.get("element_id") == "answer")["content"] = opening
         render_hash = fingerprint(card)
         structure_hash = structure_fingerprint(card)
         text_snapshot = p.body
@@ -266,13 +297,22 @@ class Engine:
                 p.update_attempts += 1
             self.store.save(p)
             try:
-                if (not p.terminal and p.typing and p.last_structure_hash == structure_hash
-                        and hasattr(self.transport, "update_body")):
+                if panel_only:
+                    if not await self._patch_panel(p, ref, previous["body"]["elements"][-1], elements[-1]):
+                        # Only an explicit non-commit permits the ordinary whole-card path.
+                        if p.terminal:
+                            return
+                        p.sequence += 1
+                        self.store.save(p)
+                        await self.transport.update(route, ref, card, p.sequence)
+                elif (not p.terminal and p.typing and p.last_structure_hash == structure_hash
+                        and hasattr(self.transport, "update_body") and (not live or
+                        (previous and body_text(card).startswith(body_text(previous))))):
                     await self.transport.update_body(route, ref, body_text(card), p.sequence)
                 else:
                     await self.transport.update(route, ref, card, p.sequence)
             except RateLimited:
-                if p.terminal:
+                if terminal_frame:
                     p.update_attempts -= 1
                 raise
             except Rejected:
@@ -288,7 +328,7 @@ class Engine:
                 if p.delivery == "confirmed":
                     p.diagnostic = "body_confirmed_final_style_pending"
                     await self._close(p)
-                elif p.terminal:
+                elif terminal_frame:
                     p.mode = "text"
                     self.store.save(p)
                     await self._text(p)
@@ -296,6 +336,21 @@ class Engine:
             p.clarify_ack = prompt_hash
             p.last_render_hash = render_hash
             p.last_structure_hash = structure_hash
+        if live:
+            if deferred_panel is None:
+                panel_at = self.clock()
+            elif (not p.terminal and self.clock() - panel_at >= 5 and hasattr(self.transport, "update_metrics")
+                  and p.identity.key not in self._panel_rejected and elements[-1] != deferred_panel):
+                p.sequence += 1
+                self.store.save(p)
+                if await self._patch_panel(p, ref, elements[-1], deferred_panel):
+                    elements[-1] = deferred_panel
+                    p.last_render_hash = fingerprint(card)
+                    p.last_structure_hash = structure_fingerprint(card)
+                    panel_at = self.clock()
+            self._flow_frames[p.identity.key] = (card, panel_at)
+            if opening is not None:
+                await self._flush_opening(p, ref, card)
         # A preview write can finish after the host supplied a final. Its ACK
         # belongs to the preview, even if the two bodies happen to match.
         if terminal_frame:
@@ -316,6 +371,48 @@ class Engine:
             # Events arriving during I/O remain in the current Phase; next
             # coalesced flush reads them instead of restoring the old snapshot.
             p.diagnostic = "newer_snapshot_waiting"
+
+    async def _patch_panel(self, p, ref, old, new):
+        # Do not reset the reader's expanded/collapsed state on a heartbeat.
+        changes = {k: new[k] for k in ("header", "elements") if new[k] != old[k]}
+        if not changes:
+            return True
+        try:
+            await self.transport.update_metrics(p.identity.route, ref, changes, p.sequence)
+        except RateLimited:
+            raise
+        except Rejected:
+            self._panel_rejected.add(p.identity.key)
+            return False
+        return True
+
+    async def _flush_opening(self, p, ref, card):
+        """One native cumulative write under the same phase lock, with no playback timer."""
+        if (p.terminal not in ("", "final") or p.clarify_prompt or p.metrics.get("waiting")
+                or p.seal != "open" or p.mode != "card"):
+            return
+        try:
+            latest = self._render(p)
+        except CardBudgetExceeded:
+            return
+        text = body_text(latest)
+        # Only the prefix actually displayed is immutable. The host may
+        # revise unseen text between its first snapshot and the opening ACK.
+        if (not text.startswith(body_text(card)) or text == body_text(card)
+                or any(e.get("element_id") == "long_preview_notice" for e in latest["body"]["elements"])):
+            return
+        p.sequence += 1
+        self.store.save(p)
+        try:
+            await self.transport.update_body(p.identity.route, ref, text, p.sequence)
+        except RateLimited:
+            raise
+        except Rejected:
+            self._flow_frames.pop(p.identity.key, None)
+            return
+        # The ACK is for a preview only, including when the final raced it.
+        next(e for e in card["body"]["elements"] if e.get("element_id") == "answer")["content"] = text
+        p.last_render_hash = fingerprint(card)
 
     async def _close(self, p: Phase):
         if p.seal == "closed" or not p.card_id:
@@ -413,7 +510,7 @@ class Coalescer:
         self.wake = asyncio.Event()
         self.scheduled = self.writes = self.coalesced = 0
 
-    def schedule(self, *, terminal: bool = False):
+    def schedule(self, *, terminal: bool = False, immediate: bool = False):
         if self.closed:
             return
         self.scheduled += 1
@@ -421,14 +518,14 @@ class Coalescer:
             self.coalesced += 1
         self.pending = True
         self.terminal |= terminal
-        if terminal:
+        if terminal or immediate:
             self.wake.set()
         if self.task is None or self.task.done():
             self.task = asyncio.create_task(self._run())
 
     async def _run(self):
         while self.pending:
-            if not self.terminal:
+            if not self.terminal and not self.wake.is_set():
                 try:
                     await asyncio.wait_for(self.wake.wait(), timeout=self.interval)
                 except asyncio.TimeoutError:

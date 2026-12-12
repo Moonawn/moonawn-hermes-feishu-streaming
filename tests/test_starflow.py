@@ -57,7 +57,7 @@ class StarflowTests(unittest.TestCase):
         elements = card['body']['elements']
         self.assertNotIn('background_style', elements[0])
         self.assertNotIn('stream_state', [e.get('element_id') for e in elements])
-        self.assertEqual(elements[-1]['elements'][-1]['element_id'], 'usage_summary')
+        self.assertNotIn('usage_summary', json.dumps(elements))
         def expanded():
             rows = render(phase)['body']['elements'][-1]['elements']
             return next(r['expanded'] for r in rows if r.get('element_id') == 'loop_1')
@@ -105,20 +105,45 @@ class StarflowTests(unittest.TestCase):
         panel = render(p)['body']['elements'][-1]
         title = panel['header']['title']['content'].replace('\u00a0', ' ')
         self.assertNotIn('\n', title)
-        self.assertIn('12.3s · deepseek-flash · 35.2K Token · 命中 98.86% · 48.1 tok/s', title)
+        self.assertIn('12.3s · deepseek-flash · 35.2K Token · 命中 98.86% · 均速 48.1 tok/s', title)
         self.assertIn('Answer', panel['elements'][1]['content'])
-        raw = panel['elements'][-1]['content']
+        time = panel['elements'][-2]['content']
+        usage = panel['elements'][-1]
+        self.assertEqual(usage['element_id'], 'loop_usage')
+        self.assertFalse(usage['expanded'])
+        totals = usage['header']['title']['content'].replace('\u00a0', ' ')
+        for field in ['35,160 Token', '输入 34,569', '输出 591']:
+            self.assertIn(field, totals)
+        raw = usage['elements'][0]['content']
         self.assertIn('含\u2060推\u2060理\u00a0348', raw)
         self.assertIn('工\u2060具\u00a01/1', raw)
-        facts = raw.replace('\u00a0', ' ').replace('\u2060', '')
+        facts = (raw + time).replace('\u00a0', ' ').replace('\u2060', '')
         self.assertNotIn('98.86%', facts)
-        for field in ['等首段 12.1s', '产出 180ms', 'Token 35,160', '创建 0', '含推理 348', '非缓存输入 393']:
+        for field in ['等首段 12.1s', '产出 180ms', '创建 0', '含推理 348', '非缓存输入 393']:
             self.assertIn(field, facts)
         p.header['footer'] = 'compact'
         slim = render(p)['body']['elements'][-1]
         self.assertNotIn('deepseek-flash', slim['header']['title']['content'])
-        self.assertIn('命中\u00a098.86%', slim['elements'][-1]['content'].replace('\u2060', ''))
-        self.assertIn('deepseek-flash', slim['elements'][-1]['content'])
+        detail = slim['elements'][-1]['elements'][0]['content']
+        self.assertIn('命中\u00a098.86%', detail.replace('\u2060', ''))
+        self.assertIn('deepseek-flash', detail)
+
+    def test_native_flow_has_one_status_no_placeholders_and_no_premature_speed(self):
+        p = self.phase(metrics={'elapsed_s': 2.1, 'iteration': 1},
+                       tools={'x': dict(label='terminal', state='running', iteration=1)})
+        head, rule, panel = render(p)['body']['elements']
+        self.assertIn('terminal 运行中', json.dumps(head, ensure_ascii=False))
+        self.assertEqual(rule['tag'], 'hr')
+        self.assertNotIn('—', panel['header']['title']['content'])
+        p.metrics.update(usage=dict(input=100, output=25, cache_read=0),
+                         output_rate=50, rate_basis='turn_elapsed')
+        title = render(p)['body']['elements'][-1]['header']['title']['content']
+        self.assertIn('命中\u00a00%', title)
+        self.assertNotIn('tok/s', title)
+        p.header_layout = 4
+        old = render(Phase.decode(p.encode()))
+        self.assertIn('stream_state', json.dumps(old))
+        self.assertIn('tok/s', old['body']['elements'][-1]['header']['title']['content'])
 
     def test_unavailable_counters_and_long_model(self):
         model = 'provider/long-public-example-model-name-v7'
@@ -156,6 +181,91 @@ class StarflowTests(unittest.TestCase):
 
 
 class StarflowDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    def live_session(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = Store(Path(directory.name) / 'live.db')
+        self.addCleanup(store.close)
+        fake = FakeLark()
+        engine = Engine(store, fake)
+        identity = Identity(Route('app', 'bot', 'profile', 'chat', 'B'), 'turn')
+        p = engine.accept(Event(identity, 'begin', 0, 'begin', data={'header': dict(
+            style='starflow', png='still', gif='wait', write='writing')}))
+        return engine, fake, p
+
+    async def test_native_timer_and_bursty_text_do_not_remount_the_card(self):
+        engine, fake, p = self.live_session()
+        await engine.sync(p.identity.key)
+        p.metrics.update(elapsed_s=4)
+        await engine.sync(p.identity.key)
+        self.assertEqual(fake.counts['update_metrics'], 1)
+        text = '雾港书店。' + '库存核对，' * 24
+        engine.accept(Event(p.identity, 'one', 1, 'snapshot', text))
+        await engine.sync(p.identity.key)
+        self.assertEqual([h[2] for h in fake.history[-2:]], ['雾港书店。', text])
+        p.metrics.update(elapsed_s=5)
+        engine.accept(Event(p.identity, 'two', 2, 'snapshot', text+'完成'))
+        await engine.sync(p.identity.key)
+        self.assertEqual(fake.counts['update_body'], 2)
+        self.assertEqual(fake.counts['update'], 1)
+        engine.accept(Event(p.identity, 'fix', 3, 'snapshot', '更正库存'))
+        await engine.sync(p.identity.key)
+        self.assertEqual(fake.history[-1][0], 'update')
+        self.assertEqual(body_text(fake.cards[p.card_id]['card']), '更正库存')
+
+    async def test_final_racing_first_phrase_still_needs_a_separate_verified_final(self):
+        for final in ('更短的修订', '雾港书店。修订了未展示的部分', '雾港书店。' + '核对' * 50 + '结束'):
+            engine, fake, p = self.live_session()
+            await engine.sync(p.identity.key)
+            entered, release = asyncio.Event(), asyncio.Event()
+            fake.update_barrier = entered, release
+            text = '雾港书店。' + '核对' * 50
+            engine.accept(Event(p.identity, 'one', 1, 'snapshot', text))
+            writer = asyncio.create_task(engine.sync(p.identity.key))
+            await asyncio.wait_for(entered.wait(), 2)
+            engine.accept(Event(p.identity, 'end', 2, 'final', final))
+            release.set()
+            await writer
+            self.assertEqual(fake.counts['update_body'], int(final.startswith('雾港书店。')))
+            self.assertFalse(engine.confirmed(p.identity, final))
+            await engine.sync(p.identity.key)
+            self.assertTrue(engine.confirmed(p.identity, final))
+            self.assertEqual(body_text(fake.cards[p.card_id]['card']), final)
+            self.assertEqual(p.seal, 'closed')
+            self.assertFalse(engine._flow_frames)
+
+    async def test_markdown_anchor_and_long_output_keep_clock_and_body_independent(self):
+        engine, fake, p = self.live_session()
+        now = [100]
+        engine.clock = lambda: now[0]
+        await engine.sync(p.identity.key)
+        text = '**库存核对**\n\n' + '核对数字。' * 100
+        engine.accept(Event(p.identity, 'one', 1, 'snapshot', text))
+        await engine.sync(p.identity.key)
+        self.assertEqual([v[2] for v in fake.history[-2:]], ['', text])
+        now[0] += 6
+        p.metrics.update(elapsed_s=6)
+        engine.accept(Event(p.identity, 'two', 2, 'snapshot', text+'结束'))
+        await engine.sync(p.identity.key)
+        self.assertEqual([v[0] for v in fake.history[-2:]], ['update_body', 'update_metrics'])
+        self.assertEqual(body_text(fake.cards[p.card_id]['card']), text+'结束')
+
+    async def test_rejected_timer_falls_back_but_uncertain_timer_does_not(self):
+        for fault in ('reject', 'lost_ack', 'rate_limit'):
+            engine, fake, p = self.live_session()
+            await engine.sync(p.identity.key)
+            fake.fail_next('update_metrics', fault)
+            p.metrics.update(elapsed_s=3)
+            await engine.sync(p.identity.key)
+            self.assertEqual(fake.counts['update'], int(fault == 'reject'))
+            self.assertEqual(fake.counts['create'], 1)
+            self.assertEqual(p.delivery, 'unknown' if fault == 'lost_ack' else 'pending')
+            if fault == 'reject':
+                p.metrics.update(elapsed_s=5)
+                await engine.sync(p.identity.key)
+                self.assertEqual(fake.counts['update_metrics'], 1)
+                self.assertEqual(fake.counts['update'], 2)
+
     async def test_two_threads_keep_their_own_long_and_short_finals(self):
         with tempfile.TemporaryDirectory() as directory:
             store = Store(Path(directory) / 'offline.db')

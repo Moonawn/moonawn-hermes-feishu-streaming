@@ -70,6 +70,18 @@ class FakeLark:
         if fault == "lost_ack":
             raise UnknownOutcome("synthetic update committed, receipt lost")
 
+    async def update_metrics(self, route, ref, panel, sequence):
+        fault = self._attempt("update_metrics")
+        c = self._card(route, ref)
+        elements = c["card"]["body"]["elements"]
+        if sequence <= c["sequence"] or elements[-1].get("element_id") != "metrics":
+            raise Rejected("missing panel or stale sequence")
+        elements[-1].update(deepcopy(panel))
+        c["sequence"] = sequence
+        self.history.append(("update_metrics", ref.card_id, body_text(c["card"])))
+        if fault == "lost_ack":
+            raise UnknownOutcome("synthetic metrics receipt lost")
+
     async def close(self, route: Route, ref: Ref, sequence: int):
         fault = self._attempt("close")
         c = self._card(route, ref)

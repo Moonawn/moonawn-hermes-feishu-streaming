@@ -62,6 +62,13 @@ class DocumentedAPI:
             item["sequence"] = body["sequence"]
             if path.endswith("/content"):
                 next(e for e in item["card"]["body"]["elements"] if e.get("element_id") == "answer")["content"] = body["content"]
+            elif path.endswith("/elements/metrics"):
+                changes = json.loads(body["partial_element"])
+                if method != "PATCH" or set(changes) - {"header", "elements"}:
+                    raise AssertionError("timer must preserve the open disclosure")
+                if '"column_set"' in json.dumps(changes):
+                    raise AssertionError("no padded nested columns in a component patch")
+                item["card"]["body"]["elements"][-1].update(changes)
             elif path.endswith("/settings"):
                 item["card"]["config"].update(json.loads(body["settings"])["config"])
             else:
@@ -107,6 +114,26 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def sync(self):
         return await self.engine.sync(self.identity.key)
+
+    async def test_starflow_idle_clock_patches_only_header_and_keeps_open_panel(self):
+        p = self.engine.phases[self.identity.key]
+        p.header = {"style": "starflow", "title": "demo"}
+        p.metrics = {"elapsed_s": 2, "iteration": 1}
+        await self.sync()
+        panel = self.wire.cards[p.card_id]["card"]["body"]["elements"][-1]
+        panel["expanded"] = True
+        p.metrics["elapsed_s"] = 4
+        await self.sync()
+        method, path, body = self.wire.requests[-1]
+        self.assertEqual(method, "PATCH")
+        self.assertTrue(path.endswith("/elements/metrics"))
+        self.assertEqual(set(json.loads(body["partial_element"])), {"header"})
+        self.assertTrue(panel["expanded"])
+        self.assertIn("4.0s", panel["header"]["title"]["content"])
+        p.tools["a"] = dict(label="terminal", state="done", iteration=1, preview="ls")
+        await self.sync()
+        self.assertIn("terminal", json.dumps(panel["elements"]))
+        self.assertTrue(panel["expanded"])
 
     async def test_missing_reply_anchor_never_triggers_text_or_chat_resend(self):
         self.event("final", "只属于这个话题的答复")

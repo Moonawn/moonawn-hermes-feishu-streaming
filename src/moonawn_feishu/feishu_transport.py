@@ -283,6 +283,10 @@ class FeishuTransport:
     async def update_body(self, route, ref, text, sequence):
         await self._card_write(route, ref, sequence, "/elements/answer/content", "PUT", {"content": text})
 
+    async def update_metrics(self, route, ref, changes, sequence):
+        await self._card_write(route, ref, sequence, "/elements/metrics", "PATCH",
+                               {"partial_element": json.dumps(changes, ensure_ascii=False)})
+
     async def close(self, route, ref, sequence):
         await self._card_write(route, ref, sequence, "/settings", "PATCH", {"settings": json.dumps({"config": {"streaming_mode": False}})})
         self.store.save_operation("sealed:" + ref.card_id, {"route": asdict(route), "message_id": ref.message_id})

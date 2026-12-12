@@ -17,6 +17,20 @@ from moonawn_feishu.store import Store
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_first_public_snapshot_wakes_without_disabling_coalescing(self):
+        runtime = Runtime(self.engine, interval=30)
+        session = runtime.begin(replace(self.scope, header={"style": "starflow"}))
+        session.emit("snapshot", "<think>private")
+        self.assertFalse(session.queue.wake.is_set())
+        session.emit("snapshot", "库存")
+        await asyncio.wait_for(session.queue.drain(), 1)
+        self.assertEqual(self.fake.history[-1][2], "库存")
+        session.emit("snapshot", "库存核对")
+        self.assertFalse(session.queue.wake.is_set())
+        self.assertTrue(await asyncio.wait_for(session.commit("库存核对完成"), 1))
+        self.assertEqual(self.fake.counts["create"], 1)
+        self.assertEqual(session.phase.seal, "closed")
+
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.tmp.name) / "test.db")
