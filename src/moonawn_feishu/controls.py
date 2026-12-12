@@ -165,6 +165,18 @@ class ControlService:
         return self.adapter._moonawn_scope(source, key, anchor, anchor).route
 
     async def listing(self, source):
+        if hasattr(self.host, "persistence"):
+            # The v1 host owns scoping, ranking, and row-level visibility.
+            # Never widen a failed or empty native query via the legacy DB.
+            if self.host.persistence is None:
+                raise Unavailable("native session history unavailable")
+            current = await self.host.async_session_store.get_or_create_session(source)
+            rows, cross_origin, _ = await self.host._resume_listing_rows(
+                source, self.host._session_key_for_source(source), allow_all=False,
+                include_unnamed=True, search_query=None)
+            if cross_origin:
+                raise Conflict("unexpected cross-origin listing")
+            return str(current.session_id), rows[:10]
         if not getattr(self.host, "_session_db", None):
             raise Unavailable("native session history unavailable")
         from hermes_cli.session_listing import query_session_listing
@@ -301,7 +313,7 @@ class ControlService:
             if panel.get("superseded"):
                 return
             if panel["expires_at"] <= self.clock():
-                await self.notice(panel, "会话面板已过期，请发送 /sessions 重新打开。", nonce + ":expired")
+                await self.notice(panel, "会话面板已过期，请重新打开会话面板。", nonce + ":expired")
                 return
             if op["state"] != "ready":
                 await self.notice(panel, "该操作已提交，请刷新会话列表查看当前状态。", nonce + ":duplicate")
@@ -353,7 +365,7 @@ class ControlService:
                 await self.notice(panel, "当前会话已变化或仍在执行。请刷新列表；需要并行时选择另开独立话题。", nonce)
             except (Unavailable, Rejected):
                 op["state"] = "refused"
-                await self.notice(panel, "当前群聊、权限或接口不支持此操作。原会话保持原状，请使用 /sessions 查看。", nonce)
+                await self.notice(panel, "当前群聊、权限或接口不支持此操作。原会话保持原状，请刷新会话面板查看。", nonce)
             except (UnknownOutcome, RateLimited):
                 op["state"] = "unknown"
                 await self.notice(panel, "操作回执暂未确认，请先检查话题和会话列表，避免重复创建。", nonce)
@@ -377,8 +389,13 @@ class ControlService:
 def install_feature_hooks(turn_runner, session_class, busy_class=None):
     from .plugin import _dispatch, check_signature
     wire = turn_runner._wire_turn_agent_callbacks
-    originals = {name: getattr(session_class, name) for name in (
-        "_handle_sessions_command", "_handle_reset_command", "_handle_resume_command")}
+    unified = not hasattr(session_class, "_handle_sessions_command")
+    panel_handler = "_handle_resume_command" if unified else "_handle_sessions_command"
+    if unified:
+        check_signature(session_class._resume_listing_rows,
+                        {"source", "session_key", "allow_all", "include_unnamed", "search_query"})
+    originals = {name: getattr(session_class, name) for name in
+                 dict.fromkeys((panel_handler, "_handle_reset_command", "_handle_resume_command"))}
     original_allowed = session_class._resume_target_allowed
     check_signature(original_allowed, {"source", "target_id", "allow_override"})
     check_signature(session_class._same_origin_chat, {"current", "origin"})
@@ -389,19 +406,29 @@ def install_feature_hooks(turn_runner, session_class, busy_class=None):
     if original_busy:
         check_signature(original_busy, {"event", "cmd_def", "quick_key", "source"})
 
+    panel_command = "/resume" if unified else "/sessions"
+
+    def wants_panel(event):
+        if not unified:
+            return True
+        raw = (getattr(event, "text", "") or "").strip().split(maxsplit=1)
+        return bool(raw and raw[0].lower() == "/resume")
+
     async def busy_panel(self, event, cmd_def, quick_key, source):
         adapter = self._delivery_adapter_for(source)
         controls = getattr(adapter, "_moonawn_controls", None)
-        if (controls and cmd_def.name == "sessions" and event.get_command() == "sessions"
+        if (controls and cmd_def.name == ("resume" if unified else "sessions")
+                and wants_panel(event) and (unified or event.get_command() == "sessions")
                 and not event.get_command_args().strip() and event.allow_gateway_control
                 and quick_key == self._session_key_for_source(source)):
             # Admission and slash ACL already ran upstream. Recheck the ACL at
             # this scoped read-only entry; never dispatch /new or /resume here.
-            denied = self._check_slash_access(source, "sessions")
+            denied = (await self._slash_access_reply(source, "resume", "") if unified
+                      else self._check_slash_access(source, "sessions"))
             if denied is not None:
                 return denied
             async with self._async_profile_scope_for_source(source):
-                return await self._handle_sessions_command(event)
+                return await getattr(self, panel_handler)(event)
         return await original_busy(self, event, cmd_def, quick_key, source)
 
     @wraps(wire)
@@ -429,7 +456,7 @@ def install_feature_hooks(turn_runner, session_class, busy_class=None):
                 if (not panel or op["state"] not in {"dispatching", "submitted"} or op["action"] != expected_action
                         or panel["profile"] != adapter._moonawn_profile
                         or event.source.to_dict() != panel["source"]):
-                    return "会话操作已失效，请重新打开 /sessions。"
+                    return f"会话操作已失效，请重新打开 {panel_command}。"
                 # A delayed background command must not switch a newer session.
                 try:
                     await controls.guard(event.source, panel, op)
@@ -450,21 +477,26 @@ def install_feature_hooks(turn_runner, session_class, busy_class=None):
                                         notice="已新建会话。" if op["action"] == "new" else "已切换会话，后续消息会沿用该上下文。")
                     return None
                 except (Conflict, Unavailable, Rejected, UnknownOutcome, RateLimited):
-                    return "会话已切换，面板暂未刷新。可发送 /sessions 重新打开。"
-            if name == "_handle_sessions_command":
+                    return f"会话已切换，面板暂未刷新。可发送 {panel_command} 重新打开。"
+            is_panel = name == panel_handler and wants_panel(event) and getattr(event, "allow_gateway_control", False)
+            if is_panel:
                 args = event.get_command_args().strip().split(maxsplit=2)
-                if args[:1] == ["style"] and event.allow_gateway_control:
+                if unified and (not args or args[0] == "style"):
+                    denied = await self._slash_access_reply(event.source, "resume", event.get_command_args())
+                    if denied is not None:
+                        return denied
+                if args[:1] == ["style"]:
                     if len(args) < 2:
-                        return "用法：/sessions style 风格名 [卡头标题]。可选：" + "、".join(STYLE_LABELS.values())
+                        return f"使用 {panel_command} style 风格名 [卡头标题]。可选风格有" + "、".join(STYLE_LABELS.values())
                     return await controls.set_header(event.source, args[1], args[2] if len(args) == 3 else None)
-            if name == "_handle_sessions_command" and not event.get_command_args().strip():
+            if is_panel and not event.get_command_args().strip():
                 try:
                     await controls.show(event.source, event.reply_anchor_override or event.message_id)
                     return None
                 except (Conflict, Unavailable, Rejected):
                     return await original(self, event)
                 except (UnknownOutcome, RateLimited):
-                    return "会话面板回执暂未确认，可使用 /resume 查看原生文字列表。"
+                    return "会话面板回执暂未确认，可使用 /resume full 查看原生文字列表。"
             return await original(self, event)
         return command
 
@@ -473,6 +505,8 @@ def install_feature_hooks(turn_runner, session_class, busy_class=None):
     async def allowed(self, source, target_id, allow_override=False):
         if await original_allowed(self, source, target_id, allow_override=allow_override):
             return True
+        if unified:
+            return False
         adapter = self._delivery_adapter_for(source)
         controls = getattr(adapter, "_moonawn_controls", None)
         return await controls.persisted_owner(source, target_id) if controls else False

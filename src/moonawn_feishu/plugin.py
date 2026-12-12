@@ -955,7 +955,18 @@ def adapter_class(native):
 def register(ctx):
     if any("hermes_lark_streaming" in name or "hermes_feishu_streaming_card" in name for name in sys.modules):
         raise RuntimeError("another Feishu streaming plugin is loaded; only one delivery owner is supported")
-    from plugins.platforms.feishu import adapter as feishu
+    from gateway.platform_registry import platform_registry
+    try:
+        from plugins.platforms.feishu import adapter as feishu
+        register_feishu = feishu.register
+    except ModuleNotFoundError as exc:
+        if exc.name != "plugins.platforms.feishu":
+            raise
+        # Hermes 1.0 ships the adapter separately. Load its official package
+        # as a dependency, never a second independently enabled platform.
+        if platform_registry.get("feishu") is not None:
+            raise RuntimeError("Feishu platform already registered; only one delivery owner is supported")
+        from starflow_official import adapter as feishu, register as register_feishu
     from gateway import stream_consumer
     from gateway.run_turn import GatewayTurnMixin
     from gateway.run_notifications import GatewayNotificationsMixin
@@ -980,10 +991,15 @@ def register(ctx):
     undo_features = None
 
     class Registration:
+        registered = False
+
         def __getattr__(self, key):
             return getattr(ctx, key)
 
         def register_platform(self, **kwargs):
+            if self.registered:
+                raise RuntimeError("duplicate platform registration")
+            self.registered = True
             kwargs["adapter_factory"] = replacement
             return ctx.register_platform(**kwargs)
 
@@ -994,7 +1010,10 @@ def register(ctx):
         from gateway.run_busy import GatewayBusySessionMixin
         from .controls import install_feature_hooks
         undo_features = install_feature_hooks(TurnRunner, GatewaySessionCommandsMixin, GatewayBusySessionMixin)
-        feishu.register(Registration())
+        registration = Registration()
+        register_feishu(registration)
+        if not registration.registered:
+            raise RuntimeError("Feishu adapter registration was skipped")
         def unload():
             undo_features()
             undo_progress()

@@ -276,6 +276,18 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             phase = await self.sync()
         return phase, expected, observed
 
+    async def test_table_first_projection_accepts_only_expected_line_and_separator(self):
+        phase, expected, _ = await self._run_projection_fixture(fixture_name="first_table")
+        self.assertEqual((phase.mode, phase.delivery, phase.seal), ("card", "confirmed", "closed"))
+        self.assertTrue(self.engine.confirmed(self.identity, expected))
+        self.assertEqual(len(self.wire.messages), 1)
+
+    async def test_table_first_changed_cell_must_not_be_accepted(self):
+        phase, expected, _ = await self._run_projection_fixture(
+            fixture_name="first_table", transform=lambda s: s.replace("| 39 |", "| 38 |"))
+        self.assertEqual((phase.mode, phase.delivery, phase.seal), ("text", "confirmed", "closed"))
+        self.assertTrue(self.engine.confirmed(self.identity, expected))
+
     async def test_recorded_markdown_projection_keeps_code_and_table_in_one_card(self):
         phase, expected, observed = await self._run_projection_fixture()
         self.assertEqual((phase.mode, phase.delivery, phase.seal), ("card", "confirmed", "closed"))

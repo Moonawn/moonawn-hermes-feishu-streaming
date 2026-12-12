@@ -40,7 +40,12 @@ async def check():
         from hermes_cli.plugins import PluginManager
         from hermes_cli.plugins_manifest import PluginManifest
         from gateway.platform_registry import platform_registry
-        from plugins.platforms.feishu.adapter import FeishuAdapter
+        catalog = Path("/opt/starflow_official/adapter.py").is_file()
+        if catalog:
+            from starflow_official.adapter import FeishuAdapter
+            assert platform_registry.get("feishu") is None
+        else:
+            from plugins.platforms.feishu.adapter import FeishuAdapter
         from gateway.run_turn import GatewayTurnMixin
         from gateway.run_turn_runner import TurnRunner
         from gateway.slash_commands_session import GatewaySessionCommandsMixin
@@ -50,7 +55,8 @@ async def check():
         original_inner = GatewayTurnMixin._run_agent_inner
         original_progress = GatewayTurnMixin._run_agent_notify_long_running
         original_wire = TurnRunner._wire_turn_agent_callbacks
-        original_sessions = GatewaySessionCommandsMixin._handle_sessions_command
+        panel_method = "_handle_resume_command" if catalog else "_handle_sessions_command"
+        original_sessions = getattr(GatewaySessionCommandsMixin, panel_method)
         original_busy = GatewayBusySessionMixin._dispatch_busy_slash_command
         manager = PluginManager()
         manifest = PluginManifest(name="moonawn-feishu", key="moonawn-feishu", version=archive.stem.removeprefix("moonawn-feishu-"),
@@ -76,7 +82,8 @@ async def check():
         media_adapter._feishu_send_with_retry = capture_media
         from gateway.run import GatewayRunner
         probe = object.__new__(GatewayRunner)
-        assert probe._command_handler_table(("sessions",))["sessions"].__func__ is GatewaySessionCommandsMixin._handle_sessions_command
+        command = "resume" if catalog else "sessions"
+        assert probe._command_handler_table((command,))[command].__func__ is getattr(GatewaySessionCommandsMixin, panel_method)
         from gateway.platforms.base import MessageEvent
         from gateway.config import Platform
         from gateway.session import SessionSource
@@ -90,11 +97,16 @@ async def check():
             _session_key_for_source=lambda source: "busy-key", _check_slash_access=lambda source, cmd: "denied",
             _async_profile_scope_for_source=profile_scope, _handle_sessions_command=show_panel)
         busy_probe._dispatch_busy_slash_command = lambda *args: GatewayBusySessionMixin._dispatch_busy_slash_command(busy_probe, *args)
-        busy_source = SessionSource(Platform.FEISHU, "synthetic-chat", user_id="synthetic-owner")
-        busy_event = MessageEvent(text="/sessions", source=busy_source, allow_gateway_control=True)
+        if catalog:
+            busy_probe._handle_resume_command = show_panel
+            busy_probe._slash_access_reply = AsyncMock(return_value="denied")
+        busy_source = SessionSource(Platform("feishu"), "synthetic-chat", user_id="synthetic-owner")
+        busy_event = MessageEvent(text="/"+command, source=busy_source, allow_gateway_control=True)
         assert await GatewayRunner._hm_busy_slash_or_photo(busy_probe, busy_event, busy_source, "busy-key") == (True, "denied")
         assert not panel_calls
         busy_probe._check_slash_access = lambda source, cmd: None
+        if catalog:
+            busy_probe._slash_access_reply = AsyncMock(return_value=None)
         assert await GatewayRunner._hm_busy_slash_or_photo(busy_probe, busy_event, busy_source, "busy-key") == (True, None)
         assert panel_calls == ["profile", "panel"]
         mod = sys.modules[loaded.module.__package__ + ".moonawn_feishu.feishu_transport"]
@@ -118,10 +130,20 @@ async def check():
         import importlib
         package = loaded.module.__package__ + ".moonawn_feishu."
         plugin = importlib.import_module(package + "plugin")
+        if catalog:
+            try:
+                plugin.register(SimpleNamespace())
+            except RuntimeError as exc:
+                assert "already registered" in str(exc)
+            else:
+                raise AssertionError("duplicate platform registration allowed")
+            assert platform_registry.get("feishu").adapter_factory is entry.adapter_factory
+            assert "plugins.platforms.feishu" not in sys.modules
         doctor = importlib.import_module(package + 'doctor')
         diagnosis = doctor.diagnose(Path('/opt/hermes'))
         assert diagnosis['passed'], diagnosis
-        assert len(doctor.inspect_hermes(Path('/opt/hermes'))['checks']) == 19
+        assert len(doctor.inspect_hermes(Path('/opt/hermes'), catalog=catalog,
+                   feishu_package=Path('/opt/starflow_official') if catalog else None)['checks']) == 19
         # Actual native per-chat guard: an unrelated slow command cannot hold
         # /stop behind its reply. Admission remains the native handle_message.
         stop_adapter = object.__new__(entry.adapter_factory)
@@ -182,7 +204,7 @@ async def check():
         from gateway.session import SessionSource, build_session_key
         from gateway.config import Platform
         from dataclasses import replace
-        source = SessionSource(Platform.FEISHU, "synthetic-chat", user_id="synthetic-owner", thread_id="topic-a")
+        source = SessionSource(Platform("feishu"), "synthetic-chat", user_id="synthetic-owner", thread_id="topic-a")
         assert build_session_key(source) != build_session_key(replace(source, thread_id="topic-b"))
         own_store = store_mod.Store(folder / "own.db")
         runtime = runtime_mod.Runtime(engine_mod.Engine(own_store, fake_mod.FakeLark()))
@@ -247,6 +269,37 @@ async def check():
                           "context": {"open_chat_id": "synthetic-chat", "open_message_id": "synthetic-card"}}})
             controls = controls_mod.ControlService(adapter, own_store, None)
             assert controls.validate(callback)[0] == "synthetic"
+            if catalog:
+                # The real host performs the filtering. A second chat must not
+                # leak a preview even if a wide query returned its identifier.
+                native = GatewaySessionCommandsMixin()
+                native.persistence = object()
+                native._session_key_for_source = lambda s: "private-thread"
+                native._resume_row_visible = AsyncMock(side_effect=[True, False])
+                native.async_session_store = SimpleNamespace(get_or_create_session=AsyncMock(
+                    return_value=SimpleNamespace(session_id="first")))
+                service = controls_mod.ControlService(SimpleNamespace(gateway_runner=native), own_store, None)
+                with patch("hermes_cli.session_listing.query_session_listing",
+                           return_value=[{"id": "first"}, {"id": "other"}]) as listing:
+                    assert await service.listing(source) == ("first", [{"id": "first"}])
+                    assert listing.call_args.kwargs["persistence"] is native.persistence
+                    assert listing.call_args.kwargs["session_key"] == "private-thread"
+                    assert not listing.call_args.kwargs["include_all_sources"]
+                del native._resume_row_visible
+                native._gateway_session_origin_for_id = lambda sid: None
+                native.persistence = SimpleNamespace(aio=SimpleNamespace(
+                    sessions=SimpleNamespace(get=AsyncMock(return_value=None))))
+                assert not await native._resume_target_allowed(source, "other", allow_override=False)
+                # No plugin hook may treat a non-interactive event as a style command.
+                native._delivery_adapter_for = lambda s: SimpleNamespace(_moonawn_controls=service)
+                service.set_header = AsyncMock(return_value="chosen")
+                native._slash_access_reply = AsyncMock(return_value="denied")
+                style_event = MessageEvent(text="/resume style starflow", source=source, allow_gateway_control=True)
+                assert await native._handle_resume_command(style_event) == "denied"
+                service.set_header.assert_not_awaited()
+                native._slash_access_reply.return_value = None
+                assert await native._handle_resume_command(style_event) == "chosen"
+                service.set_header.assert_awaited_once_with(source, "starflow", None)
             # Run the actual pinned heartbeat loop with a visible managed card.
             # Its localized/generic text must never be the classification key.
             progress_adapter = object.__new__(entry.adapter_factory)
@@ -283,7 +336,7 @@ async def check():
         assert GatewayTurnMixin._run_agent_inner is original_inner
         assert GatewayTurnMixin._run_agent_notify_long_running is original_progress
         assert TurnRunner._wire_turn_agent_callbacks is original_wire
-        assert GatewaySessionCommandsMixin._handle_sessions_command is original_sessions
+        assert getattr(GatewaySessionCommandsMixin, panel_method) is original_sessions
         assert GatewayBusySessionMixin._dispatch_busy_slash_command is original_busy
         return {"passed": True, "hermes": doctor.source_version(Path("/opt/hermes")), "python": sys.version.split()[0],
                 "sdk": importlib.metadata.version("lark-oapi"), "sdk_wheel_sha256": None if installed_sdk else hashlib.sha256(wheel.read_bytes()).hexdigest(),

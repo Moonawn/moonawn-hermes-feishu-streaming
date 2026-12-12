@@ -45,7 +45,7 @@ class HermesBridge:
         return NativeDisposition.HOLD
 
 
-def inspect_hermes(root: Path) -> dict:
+def inspect_hermes(root: Path, *, catalog=False, feishu_package=None) -> dict:
     """AST-only source contract; no imports, credentials or gateway startup."""
     requirements = [
         ("gateway/run_busy.py", "GatewayBusySessionMixin", "_dispatch_busy_slash_command", {"event", "cmd_def", "quick_key", "source"}),
@@ -70,7 +70,13 @@ def inspect_hermes(root: Path) -> dict:
     ]
     results = []
     for path, cls, method, expected in requirements:
+        if catalog and method == "_handle_sessions_command":
+            method = "_resume_listing_rows"
+            expected = {"source", "session_key", "allow_all", "include_unnamed", "search_query"}
         target = root / path
+        if catalog and cls == "FeishuAdapter":
+            path = "starflow_official/adapter.py"
+            target = feishu_package / "adapter.py" if feishu_package else root / path
         passed = False
         reason = 'missing_source'
         try:

@@ -2,7 +2,13 @@
 
 `0.3.0rc9` 在 QA12 基础上增加停止入站隔离、运行诊断和 Agentloop 精修。它不是生产部署完成声明。
 
-## 支持边界
+## 开发版接入 Hermes 1.0.2
+
+从源码构建 dev25 及以上版本。下文 rc9 的下载说明仅适用于旧版。Hermes 1.0.2 已把飞书移出核心，准备官方 Feishu 2.0.1 包和 lark-oapi 1.7.5。将官方包目录以 `starflow_official` 为名放到宿主可导入的独立依赖路径中，保留包内的相对引用。仅由心流注册平台，不另行启用同一官方平台。升级前确认测试实例空闲，保留原插件与启动方式用于回退。
+
+运行 `python3 scripts/verify_host.py --hermes-version 1.0.2 --release-dir dist --feishu-package /path/to/feishu` 做隔离验证。静态诊断可向 doctor 传入 `--feishu-package /path/to/feishu`，运行态诊断请使用宿主的 Python 和依赖路径，并加 `--require-running`。用 `/resume` 打开面板，`/resume style starflow` 选样式，`/resume full` 列出原生会话。指定会话和搜索仍由宿主处理。
+
+## 旧版支持边界
 
 - Python 3.11+、Unix、Hermes 0.22.1 或 0.23.5、进程内 Python plugin、每进程一个 profile。
 - 原生 Feishu adapter 与 `lark-oapi` SDK 由 Hermes 提供。固定宿主验收使用 SDK 1.7.5。Hermes 0.23.5 另覆盖 SDK 1.6.8。

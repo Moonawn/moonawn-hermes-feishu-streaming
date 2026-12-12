@@ -841,9 +841,15 @@ def feishu_markdown_projection(text: str) -> str:
         end = match.end()
     result.append(outside(text[end:]))
     projected = "".join(result)
-    # A heading at the start of the answer gets one leading line in the
-    # actual CardKit projection; interior headings use the boundaries above.
-    return ("\n" if re.match(r"^#{1,6} \S", text) else "") + projected
+    # CardKit prepends one line to a leading heading or pipe table. Require
+    # a valid rule and matching column count; never trim the observed text.
+    first = text.split("\n", 2)
+    table_first = False
+    if len(first) == 3 and all(line.startswith("|") and line.endswith("|") for line in first[:2]):
+        rules = _table_cells(first[1])
+        table_first = (len(rules) == len(_table_cells(first[0]))
+                       and all(_ALIGN_CELL.fullmatch(cell) for cell in rules))
+    return ("\n" if table_first or re.match(r"^#{1,6} \S", text) else "") + projected
 
 
 def fingerprint(card: dict) -> str:

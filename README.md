@@ -16,13 +16,20 @@
 
 正文保持完整，执行过程按需展开。模型、Token、耗时和输出均速集中在底部；需要另一段上下文时，可以切换会话，也可以另开独立话题。
 
-**已发布版本为 `0.3.0rc9`，兼容目标为 Hermes 0.22.1。** 当前源码为 `0.3.0rc10.dev24` 开发预览，新增 Hermes 0.23.5 兼容；Agentloop、多会话与配置边界见 [交互设计说明](docs/interaction-design.md)。
+**已发布版本为 `0.3.0rc9`，兼容目标为 Hermes 0.22.1。** 当前源码为 `0.3.0rc10.dev26` 开发预览，适配 Hermes 0.23.5 和 1.0.2。Agentloop、多会话与配置边界见 [交互设计说明](docs/interaction-design.md)。
 
 ![Hermes 飞书流式交互：流式答复与独立会话](assets/cover.png)
 
 ## 心流主题
 
-在当前话题发送 `/sessions style starflow`，或用 `/sessions style starflow 备货` 设置标题。从旧版升级后重新选择一次，即可加载分阶段星轨。等待、调用工具和输出正文各有一段动效，等你确认或任务结束时定格。发送 `/sessions style galaxy` 恢复默认样式。
+在当前话题选择样式，命令末尾可追加短标题。
+
+| Hermes | 会话面板 | 选用心流 | 恢复默认 |
+|---|---|---|---|
+| 1.0.2 | `/resume` | `/resume style starflow 备货` | `/resume style galaxy` |
+| 0.22.1、0.23.5 | `/sessions` | `/sessions style starflow 备货` | `/sessions style galaxy` |
+
+从旧版升级后重新选择一次，即可加载分阶段星轨。等待、调用工具和输出正文各有一段动效，等你确认或任务结束时定格。
 
 底栏只显示已回报的数据，窄屏可换行。有正文后显示整轮输出均速，包含工具等待。展开 Agentloop 可查看最近五轮、首段等待、产出时长和输入输出量。点工具名看调用摘要，点用量看缓存读写、推理用量和调用统计。
 
@@ -36,7 +43,7 @@
 | :--- | :--- |
 | 发送一个任务 | 正文逐步出现，最终答案保留在同一张卡片 |
 | 想了解运行进展 | 底部查看模型、Token、耗时和均速，展开 Agentloop 查看工具过程 |
-| 想接着之前的话题聊 | 用 `/sessions` 选择历史会话，恢复对应上下文 |
+| 想接着之前的话题聊 | 从会话面板选择历史会话，恢复对应上下文 |
 | 还有另一项任务 | 另开独立话题并行处理；同一话题可用 `/queue` 依次执行 |
 
 ## 效果预览
@@ -78,7 +85,7 @@
 
 可直接下载 [预发布安装包与 SHA-256](https://github.com/Moonawn/moonawn-hermes-feishu-streaming/releases/tag/v0.3.0rc9)，按 [安装与回退说明](docs/installation.md) 接入专用测试实例。
 
-从源码构建需要 **Python 3.11+、Unix、Hermes 0.22.1 或 0.23.5**。运行时为 Python，复用宿主的原生 Feishu SDK、认证与权限。
+从源码构建需要 **Python 3.11+、Unix、Hermes 0.22.1、0.23.5 或 1.0.2**。运行时为 Python，复用宿主的原生 Feishu SDK、认证与权限。
 
 ```sh
 git clone https://github.com/Moonawn/moonawn-hermes-feishu-streaming.git

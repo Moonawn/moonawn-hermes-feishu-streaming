@@ -13,6 +13,19 @@ from moonawn_feishu.render import short_elapsed, tool_rows
 
 
 class DoctorTests(unittest.TestCase):
+    def test_catalog_dependency_and_unified_session_contract(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'install-stamp.json').write_text('{"baseVersion":"1.0.2"}')
+            with patch('moonawn_feishu.doctor.inspect_hermes', return_value={'checks': []}) as inspect:
+                opts = dict(source_only=True, feishu_package=root)
+                self.assertFalse(diagnose(root, **opts)['passed'])
+                (root / 'plugin.yaml').write_text('name: feishu\nversion: 2.0.1\n')
+                (root / '__init__.py').write_text('raise RuntimeError("do not import")')
+                (root / 'register.py').touch()
+                self.assertTrue(diagnose(root, **opts)['passed'])
+                inspect.assert_called_with(root, catalog=True, feishu_package=root)
+
     def test_validated_host_sdk_pairs_and_unknown_versions(self):
         with tempfile.TemporaryDirectory() as folder, patch(
             'moonawn_feishu.doctor.inspect_hermes', return_value={'checks': []}
