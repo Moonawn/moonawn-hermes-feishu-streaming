@@ -321,6 +321,23 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         card = self.wire.cards[phase.card_id]
         self.assertIn("terminal", json.dumps(card, ensure_ascii=False))
 
+    async def test_sentence_before_hyphen_list_keeps_card(self):
+        phase, expected, _ = await self._run_projection_fixture(fixture_name="sentence_list")
+        self.assertEqual((phase.mode, phase.delivery, phase.seal), ("card", "confirmed", "closed"))
+        self.assertEqual(phase.diagnostic, "markdown_projection_verified")
+        self.assertTrue(self.engine.confirmed(self.identity, expected))
+        self.assertEqual(len(self.wire.messages), 1)
+
+    async def test_sentence_list_item_change_does_not_confirm(self):
+        phase, _, _ = await self._run_projection_fixture(
+            fixture_name="sentence_list", transform=lambda s: s.replace("60 件", "61 件"))
+        self.assertEqual(phase.mode, "text")
+
+    async def test_sentence_list_does_not_relax_paragraph_spacing(self):
+        phase, _, _ = await self._run_projection_fixture(
+            fixture_name="sentence_list", transform=lambda s: s.replace("件。\n\n请", "件。\n请"))
+        self.assertEqual(phase.mode, "text")
+
     async def test_real_list_intro_blank_line_projection_keeps_detail_card(self):
         phase, expected, _ = await self._run_projection_fixture(fixture_name="workshop")
         self.assertEqual((phase.mode, phase.delivery, phase.seal), ("card", "confirmed", "closed"))

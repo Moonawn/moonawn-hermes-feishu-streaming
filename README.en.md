@@ -16,7 +16,7 @@
 
 Keep the answer readable and expand execution details when needed. Model, tokens, elapsed time and average output rate share a compact footer. Resume a previous session or open another thread for a separate task.
 
-**Published prerelease: `0.3.0rc9`. Compatibility target: Hermes 0.22.1.** The source is now a `0.3.0rc10.dev21` development preview with additional Hermes 0.23.5 support; see the [interaction design notes](docs/interaction-design.md) for Agentloop, sessions and configuration boundaries.
+**Published prerelease: `0.3.0rc9`. Compatibility target: Hermes 0.22.1.** The source is now a `0.3.0rc10.dev22` development preview with additional Hermes 0.23.5 support; see the [interaction design notes](docs/interaction-design.md) for Agentloop, sessions and configuration boundaries.
 
 ![Hermes Feishu: streamed answers and independent conversations](assets/cover.png)
 

@@ -16,7 +16,7 @@
 
 正文保持完整，执行过程按需展开。模型、Token、耗时和输出均速集中在底部；需要另一段上下文时，可以切换会话，也可以另开独立话题。
 
-**已发布版本为 `0.3.0rc9`，兼容目标为 Hermes 0.22.1。** 当前源码为 `0.3.0rc10.dev21` 开发预览，新增 Hermes 0.23.5 兼容；Agentloop、多会话与配置边界见 [交互设计说明](docs/interaction-design.md)。
+**已发布版本为 `0.3.0rc9`，兼容目标为 Hermes 0.22.1。** 当前源码为 `0.3.0rc10.dev22` 开发预览，新增 Hermes 0.23.5 兼容；Agentloop、多会话与配置边界见 [交互设计说明](docs/interaction-design.md)。
 
 ![Hermes 飞书流式交互：流式答复与独立会话](assets/cover.png)
 

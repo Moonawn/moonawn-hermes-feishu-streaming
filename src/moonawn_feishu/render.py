@@ -682,10 +682,11 @@ def feishu_markdown_projection(text: str) -> str:
                     (table(after) and prev.strip() and not heading(prev) and not list_item(prev)
                      and not table(prev) and i - 1 not in rules) or
                     (i - 1 in rules and not after.startswith(("|", "#"))) or
-                    # CardKit also joins a standalone bold list introduction
-                    # to its first item. Only this observed boundary changes;
-                    # list contents and ordinary paragraph spacing stay exact.
+                    # CardKit joins a list to a colon / bold lead-in, and a
+                    # hyphen list to a sentence ending in a Chinese full stop.
+                    # Keep text, item contents and other paragraph breaks exact.
                     (list_item(after) and (prev.rstrip().endswith(("：", ":"))
+                     or (prev.endswith("。\n") and after.startswith("- "))
                      or re.fullmatch(r"\*\*[^\n]+\*\*\n?", prev))
                      and not heading(prev) and not table(prev) and not list_item(prev)) or
                     (list_item(prev) and not list_item(after) and i + 1 not in rules
