@@ -14,6 +14,7 @@ from functools import wraps
 import inspect
 import logging
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -102,6 +103,31 @@ def clean_final(adapter, text):
     return _strip_response_attachments_for_direct_send(text, adapter)
 
 
+def _redundant_install_notice(adapter, notice):
+    """Only the stock catalog hint when this very adapter owns Feishu.
+
+    An isolation, permission or load failure can add a second sentence. Never
+    swallow those, or filter ordinary messages by keywords. The host retains
+    its startup log and owns all notice files and acknowledgement state.
+    """
+    if not (getattr(adapter, "_moonawn_official_dependency", False)
+            and getattr(adapter, "_moonawn", None) is not None
+            and getattr(notice, "level", None) == "warn" and getattr(notice, "kind", None) == "sticky"
+            and re.fullmatch(r"startup-warning\.[0-9a-f]{8}", str(getattr(notice, "key", "")))):
+        return False
+    message = str(getattr(notice, "text", ""))
+    if not re.fullmatch(
+            r"⚠ Feishu / Lark moved out of core and its 'feishu' plugin is not installed, so it is off\. "
+            r"security\.allow_lazy_installs is off, so Hermes did not fetch it: run "
+            r"\x60hermes(?: -p [\w.-]+)? plugins install feishu\x60\.", message):
+        return False
+    try:
+        from gateway.platform_registry import platform_registry
+        return getattr(platform_registry.get("feishu"), "adapter_factory", None) is type(adapter)
+    except Exception:
+        return False
+
+
 class ManagedConsumer:
     def __init__(self, adapter, chat_id, config=None, metadata=None, on_new_message=None,
                  on_before_finalize=None, initial_reply_to_id=None, run_still_current=None):
@@ -111,6 +137,7 @@ class ManagedConsumer:
         self.adapter, self.chat_id, self.cfg, self.metadata = adapter, chat_id, config, metadata
         continuation = bool(dispatch.consumers and dispatch.session and dispatch.session.phase.terminal == "final")
         self.session = adapter._moonawn.begin(dispatch.scope, continuation=continuation)
+        self._interim_notes = self.session.phase.river
         dispatch.session = self.session
         dispatch.consumers += 1
         dispatch.consumer = self
@@ -157,6 +184,16 @@ class ManagedConsumer:
         if self.telemetry.agent is not None:
             return
         self.telemetry.attach(agent)
+        native_notice = getattr(agent, "notice_callback", None)
+        if callable(native_notice) and getattr(self.adapter, "_moonawn_official_dependency", False):
+            @wraps(native_notice)
+            def notify(notice):
+                if _redundant_install_notice(self.adapter, notice):
+                    logging.getLogger(__name__).info("Feishu catalog notice routed to startup log: active adapter owns Feishu")
+                    return
+                return native_notice(notice)
+            agent.notice_callback = notify
+            self._callback_restore.append((agent, "notice_callback", native_notice, notify))
         native_clarify = getattr(agent, "clarify_callback", None)
         if callable(native_clarify):
             @wraps(native_clarify)
@@ -269,7 +306,7 @@ class ManagedConsumer:
         self.mailbox.delta(text)
 
     def on_segment_break(self):
-        self.mailbox.delta(None)
+        self.mailbox.delta(None, interim=self._interim_notes)
 
     def on_commentary(self, text):
         self.mailbox.commentary(text)
@@ -345,7 +382,7 @@ class ManagedConsumer:
             return False
 
     def _drain_mailbox(self):
-        text, tools, done, progress = self.mailbox.drain(include_progress=True)
+        text, tools, done, progress = self.mailbox.drain(include_progress=True, group_lead=self._interim_notes)
         if progress is not None and progress != self._progress:
             self._progress = progress
             self._metric_at = 0
@@ -956,6 +993,7 @@ def register(ctx):
     if any("hermes_lark_streaming" in name or "hermes_feishu_streaming_card" in name for name in sys.modules):
         raise RuntimeError("another Feishu streaming plugin is loaded; only one delivery owner is supported")
     from gateway.platform_registry import platform_registry
+    official_dependency = False
     try:
         from plugins.platforms.feishu import adapter as feishu
         register_feishu = feishu.register
@@ -967,6 +1005,7 @@ def register(ctx):
         if platform_registry.get("feishu") is not None:
             raise RuntimeError("Feishu platform already registered; only one delivery owner is supported")
         from starflow_official import adapter as feishu, register as register_feishu
+        official_dependency = True
     from gateway import stream_consumer
     from gateway.run_turn import GatewayTurnMixin
     from gateway.run_notifications import GatewayNotificationsMixin
@@ -986,6 +1025,7 @@ def register(ctx):
     check_signature(feishu.FeishuAdapter._send_uploaded_key,
                     {"chat_id", "reply_to", "metadata", "caption", "key_msg_type", "key_payload", "media_tag"})
     replacement = adapter_class(feishu.FeishuAdapter)
+    replacement._moonawn_official_dependency = official_dependency
     undo = install_host_hooks(stream_consumer, GatewayTurnMixin, GatewayNotificationsMixin)
     undo_progress = None
     undo_features = None

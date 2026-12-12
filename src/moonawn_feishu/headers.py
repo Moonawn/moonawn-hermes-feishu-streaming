@@ -35,6 +35,24 @@ def column(elements, weight=0):
             "vertical_align": "center", "elements": elements}
 
 
+def river_header(title, art_key):
+    """Native label, variable width art. Never bake the topic or any text into the GIF."""
+    mark = "<font color='cus-1'>\u2002**心流**</font>"
+    if title and title != "心流":
+        mark += f"  <font color='cus-2'>{title}</font>"
+    label = {"tag": "markdown", "text_size": "normal_v2", "content": mark}
+    columns = [column([label], 0 if art_key else 1)]
+    if art_key:
+        columns.append(column([{"tag": "img", "img_key": art_key, "alt": {"tag": "plain_text", "content": "月下行舟"},
+                                "scale_type": "fit_horizontal", "preview": False}], 1))
+    return {"tag": "column_set", "element_id": "status", "flex_mode": "none", "columns": columns,
+            "background_style": "cus-0", "horizontal_spacing": "0px",
+            "padding": "0px 0px 0px 12px" if art_key else "6px 12px 6px 12px"}
+
+
+RIVER_THEME = Theme("心流", "14,38,57", "250,248,229", "157,203,204", "")
+
+
 def starflow_art(header, *, terminal, waiting, animate, tool_running, has_body):
     """Resolve a single image key, including older preferences without stage art."""
     still = header.get("png", "")

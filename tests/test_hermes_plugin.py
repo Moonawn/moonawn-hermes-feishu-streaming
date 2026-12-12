@@ -355,6 +355,33 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.media_calls, [])
         self.assertEqual(len(self.fake.cards), 1)
 
+    async def test_migration_hint_requires_active_official_factory_and_exact_notice(self):
+        consumer = ManagedConsumer(self.adapter, "chat")
+        self.adapter._moonawn_official_dependency = True
+        seen = []
+        native = seen.append
+        agent = SimpleNamespace(model="demo", notice_callback=native)
+        hint = ("⚠ Feishu / Lark moved out of core and its 'feishu' plugin is not installed, so it is off. "
+                "security.allow_lazy_installs is off, so Hermes did not fetch it: run "
+                "\x60hermes plugins install feishu\x60.")
+        notice = SimpleNamespace(key="startup-warning.abcdef12", kind="sticky", level="warn", text=hint)
+        entry = SimpleNamespace(adapter_factory=type(self.adapter))
+        registry = SimpleNamespace(platform_registry={"feishu": entry})
+        with patch.dict(sys.modules, {"gateway.platform_registry": registry}):
+            consumer.observe_agent(agent)
+            agent.notice_callback(notice)
+            self.assertFalse(seen)
+            for delta in ({"text": hint + " Additional diagnostic."}, {"level": "error"},
+                          {"key": "credits.depleted"}, {"kind": "ttl"}, {"text": "Feishu disconnected"}):
+                other = SimpleNamespace(**{**vars(notice), **delta})
+                agent.notice_callback(other)
+                self.assertIs(seen[-1], other)
+            entry.adapter_factory = object
+            agent.notice_callback(notice)
+            self.assertEqual(len(seen), 6)
+            consumer.restore_callbacks()
+            self.assertIs(agent.notice_callback, native)
+
     async def test_queued_first_turn_drains_callbacks_and_freezes_final_usage(self):
         _, _, host = self.hooks()
         consumer = await self.consumer()

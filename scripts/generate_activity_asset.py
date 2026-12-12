@@ -146,122 +146,171 @@ def generate_galaxy(animation, still):
 
 
 def generate_starflow(animation, still):
-    """Author a set of transparent 2x ribbons. All curves share the same endpoints.
+    """A moonlit crossing. Authoring only, with one global palette per loop.
 
-    The short strokes and glints work on both dark and light card surfaces.
-    Motion follows a closed time cycle, never representing a percentage.
+    Water, the curved sails and the flight of the lights share an integer
+    cycle. The inlet at left blends into the native, editable CardKit label.
+    Nothing moves by advancing a percentage or making timer-driven writes.
     """
-    w, h = 864, 60
+    import numpy as np
+
+    w, h, horizon = 960, 116, 79
+    moon_x, moon_y = 726, 41
+    ink = (14, 38, 57)
     outputs = {mode: animation.with_name(f"{animation.stem}-{mode}.{ext}") for mode, ext in
                (("tool", "gif"), ("write", "gif"), ("pause", "png"), ("error", "png"))}
     for path in [animation, still, *outputs.values()]:
         if path.exists():
             raise FileExistsError(path)
-    palette = [(0, 0, 0), (37, 132, 143), (39, 167, 162), (96, 206, 187),
-               (135, 231, 208), (76, 134, 178), (122, 164, 213), (166, 181, 222),
-               (196, 135, 59), (237, 171, 76), (255, 216, 139), (255, 242, 199),
-               (197, 92, 77), (234, 129, 95), (246, 169, 126), (56, 152, 171)]
-    rng = random.Random(328)
-    dust = [(rng.uniform(.10, .91), rng.uniform(-17, 17), rng.random()) for _ in range(80)]
+    rng = random.Random(1221)
+    y, x = np.ogrid[:h, :w]
 
-    def wave(u, strand=0, breath=0):
-        bell = math.sin(math.pi*u)
-        return h/2 + bell * (math.sin(6.8*u-.6)*6 +
-                              strand*(9+breath)*math.sin(10*u+.45))
+    def mix(a, b, weight):
+        k = np.clip(weight, 0, 1)[..., None]
+        return np.array(a)*(1-k) + np.array(b)*k
 
-    def frame(mode, t=0):
-        im = Image.new("P", (w, h), 0)
-        im.putpalette([v for rgb in palette for v in rgb] + [0]*(768-3*len(palette)))
-        draw = ImageDraw.Draw(im)
-        pulse = (1-math.cos(math.tau*t))/2
-        breath = 3*pulse if mode == "wait" else 0
-        warm = 12 if mode == "error" else 8
-        active = mode in {"wait", "tool", "write"}
+    def wash(c):
+        return Image.fromarray(np.clip(c, 0, 255).astype('uint8'))
 
-        def coord(u, lane=0):
-            return round(6+(w-12)*u), round(wave(u, lane, breath))
+    def landscape(mode):
+        sky = mix((12, 36, 59), (55, 136, 153), (y / horizon)**1.8)
+        sky = mix(sky, (255, 178, 115) if mode == 'error' else (255, 212, 154),
+                  np.exp(-((x-moon_x)/180)**2 - ((y-68)/49)**2)*.92)
+        # A little scattered light above the water and hand-cut mountain ridges.
+        sky = mix(sky, (255, 230, 179), .58*np.exp(-((x-moon_x)**2 + (y-moon_y)**2)/1350))
+        pic = wash(sky)
+        draw = ImageDraw.Draw(pic)
+        draw.ellipse((moon_x-21, moon_y-21, moon_x+21, moon_y+21), fill=(255, 239, 193))
+        r = random.Random(509)
+        for _ in range(132):
+            u, v = r.randrange(90, w), r.randrange(1, 56)
+            if abs(u-moon_x) > 70 and v < 35+9*math.sin(u/75):
+                draw.point((u, v), fill=r.choice(['#e5e5bf', '#6d9eac', '#457588']))
+        for i in range(27):
+            u, v = r.randrange(495, 850), r.randrange(38, 67)
+            draw.line((u, v, u+r.randrange(6, 63), v), fill='#f6da9f' if abs(u-moon_x)<49 else '#8db2ac')
+        for layer, (height, color, mist) in enumerate([
+                ([57, 34, 52, 33, 56, 39, 57, 44, 55, 64, 58, 67, 53, 63, 38, 44, 38], (49, 106, 131), (148, 185, 173)),
+                ([63, 58, 51, 61, 46, 55, 63, 53, 67, 56, 68, 72, 75, 65, 60, 40, 46], (22, 81, 108), (80, 154, 156)),
+                ([52, 28, 41, 19, 59, 52, 62, 73, 72, 79, 87, 87, 87, 76, 68, 64, 34], (14, 55, 82), (36, 114, 129)),
+                ([36, 49, 30, 51, 57, 70, 76, 82, 85, 98, 94, 95, 96, 80, 76, 61, 53], (10, 37, 56), (13, 66, 80))]):
+            line = np.interp(x, np.linspace(0, w, len(height)), height)
+            for period, amp in ((38, 7), (15, 3.8), (5, 1.9), (2, 1)):
+                points = np.arange(0, w+period, period)
+                line += np.interp(x, points, [r.uniform(-amp, amp) for _ in points])
+            if layer >= 2:
+                for _ in range(140):
+                    u = r.randrange(45, w)
+                    if 395 < u < 849:
+                        continue
+                    v = line[0, u]
+                    size = r.randrange(4, 21) * (.7 if layer == 2 else 1)
+                    for k in (.0, .2, .33):
+                        top = v-size*(1-k)
+                        dx = size*(.085+.32*k)
+                        draw.polygon([(u, top), (u-dx, top+size*.65), (u+dx, top+size*.65)], fill=color)
+            ridge = mix(color, mist, ((y-36)/44).clip(0, 1)**2)
+            pic = wash(np.where((y>line)[..., None], ridge, np.asarray(pic)))
+            draw = ImageDraw.Draw(pic)
+        lake = mix((40, 137, 150), (10, 45, 72), ((y-horizon)/37).clip(0, 1)**.61)
+        lake = mix(lake, (255, 198, 116), .85*np.exp(-((x-moon_x)/(24+1.1*(y-horizon).clip(0)))**2
+                   - ((y-horizon)/25)**2))
+        lake = mix(lake, (7, 32, 53), .84*np.exp(-((x-90)/255)**2))
+        pic = wash(np.where((y>=horizon)[..., None], lake, np.asarray(pic)))
+        draw = ImageDraw.Draw(pic)
+        for _ in range(330):
+            u, v = r.randrange(w), r.randrange(horizon, h)
+            c = pic.getpixel((u, v))
+            strength = r.uniform(.73, 1.33)
+            draw.line((u, v, u+r.randrange(3, 62), v), fill=tuple(min(255, int(k*strength)) for k in c))
+        # A dark bank in the foreground frames the open passage.
+        for u in range(w):
+            v = int(87+u*.13+math.sin(u/37)*5) if u<350 else int(91+(w-u)*.16+math.cos(u/18)*3)
+            if v<h:
+                draw.line((u, v, u, h), fill='#0b2940')
+        fade = (x/225).clip(0, 1)
+        return wash(mix(ink, np.asarray(pic), fade*fade*(3-2*fade)))
 
-        def glint(u, r, lane=0, tint=8):
-            x, y = coord(u, lane)
-            for i in range(-r, r+1):
-                half = round(1.45*r*(1-(abs(i)/r)**.5)**2)
-                draw.line((x-half, y+i, x+half, y+i), fill=tint+1 if abs(i) < r*.7 else tint)
-            core = min(3, (r+1)//2)
-            draw.ellipse((x-core,y-core,x+core,y+core),fill=tint+2)
+    glints = [(rng.randrange(246, w), rng.randrange(81, h), rng.randrange(5, 43),
+               rng.random()) for _ in range(47)]
+    sparkle = [(272, 14), (439, 31), (566, 17), (823, 27), (386, 21)]
 
-        # Detached dust, then three woven filaments in cool and warm ink.
-        for u, offset, seed in dust:
-            x, y = coord(u)
-            y += round(offset + (2*math.sin(math.tau*(seed+t)) if active else 0))
-            draw.point((x, y), fill=6 if seed < .5 else 2)
-            if seed > .86:
-                draw.line((x-1,y,x+1,y), fill=warm+1)
-        for lane in (-1, 1, 0):
-            for i in range(w-12):
-                u = i/(w-12)
-                if lane and (i % 6 == 0 or u < .07 or u > .95):
-                    continue
-                x, y = coord(u, lane)
-                color = ((1, 3, 2) if u < .43 else (5, 7, 6) if u < .72 else
-                         (warm, warm+2, warm+1))[lane+1]
-                if lane == 0:
-                    color = 2 if u < .43 else 5 if u < .72 else warm
-                draw.line((x,y-1,x,y+1) if lane == 0 else (x,y,x,y+1),fill=color)
-        for u in (.016, .34, .65, .984):
-            x, y = coord(u)
-            draw.ellipse((x-3,y-3,x+3,y+3),fill=2 if u<.5 else warm+1)
-        glint(.17, 7, -1, 1)
-        glint(.79, 9, 1, warm)
-        if mode == "wait":
-            # A pair of light seeds converges on the breathing central star.
-            for sign in (-1, 1):
-                for i in range(6):
-                    u = .53 + sign*(.21-.18*pulse+.011*i)
-                    x, y = coord(u)
-                    r = 3 if not i else 1
-                    draw.ellipse((x-r,y-r,x+r,y+r),fill=3 if sign<0 else 9)
-            glint(.53, 8+round(6*pulse), tint=1)
-        elif mode in {"tool", "write"}:
-            # Two lights hand off during tools. A single light follows the
-            # writing line. Ramp the tips at the edges rather than clipping
-            # a full-size star on the first or last frame.
-            for offset, lane, tint in ([(0, 1, 8), (.5, -1, 1)] if mode == "tool" else [(0, 0, 1)]):
-                pos = ((t+offset+.17)%1)*1.12
-                length = 102 if mode == "tool" else 84
-                for i in range(length):
-                    u = pos-i/(w-12)
-                    if .01 < u < .99:
-                        x, y = coord(u,lane)
-                        strength = min(1,(u-.01)*15,(.99-u)*15) * (1-i/length)**1.4
-                        r = round(3.4*strength)
-                        if r or i%3 == 0:
-                            draw.line((x,y-r,x,y+r),fill=tint+(2 if strength>.56 else 1))
-                if .01 < pos < .99:
-                    scale = min(1,(pos-.01)*11,(.99-pos)*11)
-                    radius = (10 if mode=="tool" else 8) * scale**2*(3-2*scale)
-                    if radius >= 1:
-                        glint(pos, round(radius), lane, tint)
-        elif mode in {"pause","error"}:
-            x,y = coord(.53)
-            draw.ellipse((x-13,y-13,x+13,y+13),fill=0,outline=warm,width=3)
-            if mode=="pause":
-                for dx in (-4,4):
-                    draw.line((x+dx,y-5,x+dx,y+5), fill=warm+1,width=3)
-            else:
-                draw.line((x,y-6,x,y+1),fill=warm,width=3)
-                draw.ellipse((x-2,y+4,x+2,y+7),fill=warm)
-        else:
-            glint(.53, 11, tint=1)
-        return im
+    def paint(base, mode, t):
+        a = math.tau*t
+        pic = base.copy()
+        draw = ImageDraw.Draw(pic)
+        for i, (u, v, length, offset) in enumerate(glints):
+            p = math.tau*offset + a
+            u += 13*math.sin(p)
+            if abs(u-moon_x) > 59:
+                draw.line((u, v, u+length*(.61+.38*math.cos(p)), v), fill='#50b8b3' if i%3 else '#388b9e')
+        for i in range(24):
+            u = moon_x+(6+i*.8)*math.sin(i*12.7+a)
+            v = horizon+1+i*1.37
+            r = (1+.75*math.cos(i*3-a))*(14-i*.42)
+            draw.line((u-r, v, u+r, v), fill='#fff2bb' if i<11 else '#ffcb81')
+        for i, (u, v) in enumerate(sparkle):
+            r = round(1.5+1.5*math.cos(a+i*2))
+            draw.line((u-r, v, u+r, v), fill='#ffdc90')
+            draw.line((u, v-r, u, v+r), fill='#ffedc7')
+        if mode in ('wait', 'tool', 'write'):
+            for i in range(2 if mode == 'tool' else 1):
+                f = (t+.5*i+.09)%1
+                arc = math.sin(math.pi*f)
+                if arc > .05:
+                    for j in range(38):
+                        s = max(0, f-j*.003)
+                        u, v = 288+537*s, 59-37*math.sin(math.pi*s)+4*i
+                        b = arc*(1-j/38)
+                        color = tuple(round(c*(1-b)+k*b) for c, k in
+                                      zip(pic.getpixel((int(u), int(v))), (255, 220, 136)))
+                        draw.line((u, v, u+2, v), fill=color)
+                    u, v = 288+537*f, 59-37*arc+4*i
+                    r = 4*arc
+                    draw.polygon([(u-r*1.8, v), (u-1, v-1), (u, v-r), (u+1, v-1),
+                                  (u+r*1.8, v), (u+1, v+1), (u, v+r), (u-1, v+1)], fill='#fff0b7')
+        # A single sail sits on the waterline. Its reflected light bends
+        # with the waves. Only a live tool call makes the long, forked wake.
+        cx = {'tool': 518, 'write': 589, 'done': 655}.get(mode, 456)
+        cx += {'tool': 35, 'write': 16, 'wait': 7}.get(mode, 0)*math.sin(a)
+        cy = 95+1.6*math.sin(a*2+.3)
+        for i in range(8):
+            u = cx+7*math.sin(i*13+a*2)
+            v = cy+4+2*i
+            draw.line((u-14+i, v, u+17-i, v), fill=['#ffcc74', '#e39e56', '#61aaab'][min(i//2, 2)])
+        for j in range(2):
+            length = 268 if mode=='tool' else 122
+            path = [(cx-30-i, cy+2+(i/length)*(7+6*j)+1.2*math.sin(i*.065-a*2+j))
+                    for i in range(length)]
+            draw.line(path, fill='#6de4d5' if j else '#97e7d7')
+            idx = int((t+j*.5)%1*(length-30))
+            draw.line(path[idx:idx+30], fill='#fff1be')
+        def shape(points, color):
+            draw.polygon([(round(cx+u), round(cy+v)) for u, v in points], fill=color)
+        drift = 2*math.sin(a)
+        shape([(-36,-5), (36,-7), (23,2), (-22,2)], '#11243a')
+        shape([(-36,-6), (36,-8), (30,-4), (-25,-3)], '#ffbd62')
+        shape([(-5,-7), (-5,-54), (-3,-53), (-3,-7)], '#fff3cc')
+        shape([(-4,-52), (-24,-49+drift), (-4,-46)], '#ff8653')
+        shape([(-2,-49), (19+drift,-29), (25,-11), (-2,-9)], '#ffe4a0')
+        shape([(0,-46), (6+drift,-25), (0,-10), (25,-11), (19+drift,-29)], '#ffab4d')
+        shape([(-8,-38), (-30,-12), (-8,-10)], '#fff2cc')
+        shape([(-8,-38), (-8,-10), (-16,-11)], '#f6bf76')
+        return pic
 
-    frame('done').save(still, transparency=0)
-    for mode in ("pause","error"):
-        frame(mode).save(outputs[mode], transparency=0)
-    for mode, path, count, delay in (("wait", animation, 98, 40), ("tool", outputs["tool"], 80, 40),
-                                      ("write", outputs["write"], 108, 40)):
-        frames = [frame(mode, i/count) for i in range(count)]
-        frames[0].save(path, save_all=True, append_images=frames[1:], duration=delay,
-                       loop=0, transparency=0, disposal=2, optimize=False, palette=frames[0].getpalette())
+    for mode, target, count in (('done', still, 1), ('pause', outputs['pause'], 1),
+                                ('error', outputs['error'], 1), ('wait', animation, 112),
+                                ('tool', outputs['tool'], 88), ('write', outputs['write'], 120)):
+        base = landscape(mode)
+        first = paint(base, mode, 0)
+        if count == 1:
+            first.save(target)
+            continue
+        palette = first.quantize(colors=254)
+        frames = [paint(base, mode, i/count).quantize(palette=palette, dither=Image.Dither.NONE)
+                  for i in range(count)]
+        frames[0].save(target, save_all=True, append_images=frames[1:], duration=50,
+                       loop=0, disposal=1, optimize=True, palette=palette.getpalette())
 
 
 if __name__=='__main__':

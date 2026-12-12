@@ -15,6 +15,71 @@ from moonawn_feishu.telemetry import TurnTelemetry, metric_lines, starflow_line
 
 
 class StarflowTests(unittest.TestCase):
+    def river(self, **kwargs):
+        phase = self.phase(**kwargs)
+        phase.header.update(edition="river", tool="wake", write="sail", pause="pause", error="sunset")
+        return phase
+
+    def test_river_identity_and_stage_changes_follow_native_events(self):
+        phase = self.river(metrics={"progress": "核对今天的发货量", "session_tag": "ABC123"})
+        def check(expected):
+            card = render(phase)
+            head, *body, panel = card["body"]["elements"]
+            self.assertEqual(head["columns"][1]["elements"][0]["img_key"], expected)
+            self.assertIn("心流", head["columns"][0]["elements"][0]["content"])
+            self.assertNotIn("ABC123", str(head))
+            self.assertIn("#ABC123", str(panel))
+            self.assertEqual(panel["element_id"], "metrics")
+            return body, panel["header"]["title"]["content"]
+        body, title = check("live")
+        self.assertEqual(body[0]["element_id"], "live_note")
+        self.assertIn("等待首段", title)
+        self.assertFalse(body_text(render(phase)))
+        phase.tools["x"] = dict(label="terminal", state="running", iteration=1, preview="private command")
+        self.assertIn("执行命令", check("wake")[1])
+        self.assertNotIn("private command", check("wake")[1])
+        phase.metrics.pop("progress")
+        phase.tools["x"]["state"] = "done"
+        phase.body = "正文"
+        self.assertEqual(check("sail")[0][0]["content"], "正文")
+        phase.clarify_prompt = "请选择"
+        self.assertIn("待选择", check("pause")[1])
+        phase.clarify_prompt = ""
+        phase.activity_motion = False
+        check("still")
+        phase.activity_motion = True
+        phase.terminal = "error"
+        self.assertIn("未完成", check("sunset")[1])
+        phase.terminal = "final"
+        self.assertNotIn("已完成", check("still")[1])
+        phase.header_layout = 5
+        self.assertNotIn("background_style", render(Phase.decode(phase.encode()))["body"]["elements"][0])
+
+    def test_river_summary_limits_and_detail_preserve_reported_values(self):
+        p = self.river(body="原文", terminal="final", metrics={
+            "iteration": 120, "elapsed_s": 13.5, "model": "demo-flash", "session_tag": "unsafe-tag",
+            "usage": {"input": 1000, "output": 102, "cache_read": 0, "cache_write": 30},
+            "output_rate": 7.6, "rate_basis": "turn_elapsed", "first_body_s": 2, "output_span_s": 11.5,
+            "timeline": [{"iteration": i, "model_elapsed": .1, "ended": True} for i in range(1, 121)]})
+        p.header["title"] = "有几个字符的长标题"
+        head, answer, panel = render(p)["body"]["elements"]
+        self.assertNotIn(p.header["title"], str(head))
+        self.assertEqual(answer["content"], "原文")
+        title = panel["header"]["title"]["content"].replace("\u00a0", " ").replace("\u2060", "")
+        self.assertNotIn("\n", title)
+        for value in ("Agentloop 120", "13.5s", "1,102 Token", "命中 0%", "7.6 tok/s"):
+            self.assertIn(value, title)
+        self.assertNotIn("demo-flash", title)
+        details = json.dumps(panel["elements"], ensure_ascii=False).replace("\u00a0", " ")
+        for value in ("demo-flash", "创建 30", "等首段 2.0s", "产出 11.5s", p.header["title"]):
+            self.assertIn(value, details)
+        self.assertNotIn("unsafe-tag", details)
+        self.assertEqual(details.count("Think"), 5)
+        p.header["footer"] = "compact"
+        slim = render(p)["body"]["elements"][-1]
+        self.assertNotIn("命中", slim["header"]["title"]["content"].replace("\u2060", ""))
+        self.assertIn("命中", str(slim["elements"]))
+
     def phase(self, **kwargs):
         return Phase(Identity(Route('demo', 'bot', 'demo', 'private', 'topic'), 'turn'),
                      header={'style': 'starflow', 'png': 'still', 'gif': 'live', 'title': '青杉'}, **kwargs)
@@ -233,6 +298,19 @@ class StarflowDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body_text(fake.cards[p.card_id]['card']), final)
             self.assertEqual(p.seal, 'closed')
             self.assertFalse(engine._flow_frames)
+
+    async def test_river_sends_complete_lead_while_switching_to_writing(self):
+        for intro, expected in (("**下午场到场率为 94%。**", "**下午场到场率为 94%。**"),
+                                ("## 本周安排", "## 本周安排"), ("**未完成的段落", ""),
+                                ("**[链接](https://example.com)**", ""), ("## 标题 \x60代码\x60", "")):
+            engine, fake, p = self.live_session()
+            p.header["edition"] = "river"
+            await engine.sync(p.identity.key)
+            text = intro + "\n\n" + "核对数字。" * 20
+            engine.accept(Event(p.identity, 'one', 1, 'snapshot', text))
+            await engine.sync(p.identity.key)
+            self.assertEqual([v[2] for v in fake.history[-2:]], [expected, text])
+            self.assertEqual(fake.counts["update_body"], 1)
 
     async def test_markdown_anchor_and_long_output_keep_clock_and_body_independent(self):
         engine, fake, p = self.live_session()

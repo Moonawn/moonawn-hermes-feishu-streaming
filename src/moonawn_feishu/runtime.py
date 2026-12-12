@@ -49,14 +49,29 @@ class Mailbox:
         self.max_chars, self.max_tools = max_chars, max_tools
         self.deltas = self.coalesced = 0
         self.progress = None
+        self._lead_deadline = None
 
-    def delta(self, text):
+    @staticmethod
+    def _public_note(text):
+        from .render import public_snapshot
+        from .tool_display import safe_detail
+        # Remove private blocks *before* flattening lines or truncating a note.
+        visible = public_snapshot(text).strip()
+        if not visible or any(marker.startswith(visible) for marker in ("NO_REPLY", "[SILENT]", "(empty)")):
+            return ""
+        return safe_detail(visible, 180)
+
+    def delta(self, text, *, interim=False):
         with self.lock:
             if self.done:
                 return
             if text is None:
+                # Hermes 1.0.2 explicitly ends a streamed public preamble via
+                # on_segment_break. Keep a short note if it arrived between two
+                # polls. A generic delta(None) is only a reset.
+                self.progress = self._public_note(self.text) if interim and self.dirty and not self.overflow else ""
                 self.text = ""
-                self.progress = ""
+                self._lead_deadline = None
                 return
             self.deltas += 1
             self.coalesced += int(self.dirty)
@@ -72,11 +87,10 @@ class Mailbox:
 
     def commentary(self, text):
         with self.lock:
-            if not self.done and text.strip() and not any(marker.startswith(text.strip()) for marker in ("NO_REPLY", "[SILENT]")):
+            if not self.done and (note := self._public_note(text)):
                 # Public assistant commentary is progress, not answer text.
                 # Keep one bounded slot; do not collect private reasoning.
-                from .tool_display import safe_detail
-                self.progress = safe_detail(text, 180)
+                self.progress = note
 
     def tool(self, tool_id, label, state, data=None):
         with self.lock:
@@ -105,9 +119,20 @@ class Mailbox:
             if not self.done:
                 self.done, self.final_candidate = True, final_text
 
-    def drain(self, *, include_progress=False):
+    def drain(self, *, include_progress=False, group_lead=False):
         with self.lock:
-            snapshot = self.text if self.dirty else None
+            # A burst can start with just "**" or "**周六". Give only the
+            # first emphasis span a short chance to close. The normal 25ms
+            # consumer poll releases it even without another token. Tools,
+            # finalization and plain text never wait behind the lead.
+            hold = False
+            if group_lead and self.dirty and not self.done and 0 < len(self.text) <= 122:
+                if (self.text == "*" or self.text.startswith("**") and "**" not in self.text[2:]) and "\n" not in self.text:
+                    now = time.monotonic()
+                    if self._lead_deadline is None:
+                        self._lead_deadline = now + .10
+                    hold = now < self._lead_deadline
+            snapshot = self.text if self.dirty and not hold else None
             tools = list(self.tools.items())
             for tool_id, (_, state, _) in tools:
                 if state == "running":
@@ -117,7 +142,7 @@ class Mailbox:
                         self._reported_running.popitem(last=False)
                 else:
                     self._reported_running.pop(tool_id, None)
-            self.dirty = False
+            self.dirty = hold
             self.tools.clear()
             if include_progress:
                 progress, self.progress = self.progress, None
@@ -138,8 +163,11 @@ class ReplySession:
         current = self.phase
         seq = current.seq + 1
         first_public = kind == "snapshot" and current.native_flow and current.typing and not current.body.strip()
+        first_tool = (current.river and kind == "tool" and kwargs.get("tool_state") == "running"
+                      and not current.create_attempted and not current.tool_count and not current.body)
         phase = self.runtime.engine.accept(Event(self.identity, f"{kind}:{seq}", seq, kind, text, **kwargs))
-        self.queue.schedule(terminal=bool(phase.terminal), immediate=first_public and bool(phase.body.strip()))
+        self.queue.schedule(terminal=bool(phase.terminal),
+                            immediate=first_tool or (first_public and bool(phase.body.strip())))
         return phase
 
     async def commit(self, text, *, failed=False):

@@ -148,6 +148,10 @@ class ControlService:
                 old = self.header(source)
                 header = {"style": slug, **images,
                           "title": old.get("title", "") if title is None else "" if title == "-" else title}
+                if slug == "starflow":
+                    # Only these image keys contain a full-bleed landscape.
+                    # Existing selections keep their transparent artwork until reselected.
+                    header["edition"] = "river"
             self.store.save_operation(self.topic_pref_key(source, "header"), header)
         return "已选「" + STYLE_LABELS[slug] + "」，从本话题下一条答复生效。"
 

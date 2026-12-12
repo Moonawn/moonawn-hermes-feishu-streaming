@@ -1,6 +1,6 @@
 <div align="center">
 
-# Starflow · Hermes Feishu Streaming
+# 心流 · Hermes Feishu Streaming
 
 ### Follow the progress. Keep the answer clear.
 
@@ -16,13 +16,13 @@
 
 Keep the answer readable and expand execution details when needed. Model, tokens, elapsed time and average output rate share a compact footer. Resume a previous session or open another thread for a separate task.
 
-**Published prerelease: `0.3.0rc9`. Compatibility target: Hermes 0.22.1.** The source is now a `0.3.0rc10.dev26` development preview with support for Hermes 0.23.5 and 1.0.2. See the [interaction design notes](docs/interaction-design.md) for Agentloop, sessions and configuration boundaries.
+**Published prerelease: `0.3.0rc9`. Compatibility target: Hermes 0.22.1.** The source is now a `0.3.0rc10.dev30` development preview with support for Hermes 0.23.5 and 1.0.2. See the [interaction design notes](docs/interaction-design.md) for Agentloop, sessions and configuration boundaries.
 
 ![Hermes Feishu: streamed answers and independent conversations](assets/cover.png)
 
 ## Starflow theme
 
-Use `/resume` on Hermes 1.0.2 or `/sessions` on older supported hosts. Append `style starflow` and an optional title in the target topic. Hermes 1.0.2 requires the separately supplied official Feishu 2.0.1 package importable as `starflow_official`, with Starflow as the only platform registrar. Select the theme again after upgrading to load the new artwork. The ribbon changes during waiting, tool calls and writing. It rests during confirmation and at the end of the turn. The footer shows reported values only. After text appears, its average output rate includes tool waits. Open Agentloop for the five most recent rounds, time to first content, output span and exact input/output counts. Expand a tool for its summary or usage for cache, reasoning and call details. The timer and cumulative answer can update separately. The client controls playback and printing. Append `style galaxy` to restore the default.
+Use `/resume` on Hermes 1.0.2 or `/sessions` on older supported hosts. Append `style starflow` and an optional title in the target topic. Hermes 1.0.2 requires the separately supplied official Feishu 2.0.1 package importable as `starflow_official`, with Starflow as the only platform registrar. Select the theme again after upgrading to load the new artwork. A moonlit river changes with public commentary, tool calls and writing. The model and short session tag appear inside Agentloop. It rests during confirmation and at the end of the turn. The footer shows reported values only. After text appears, its average output rate includes tool waits. Open Agentloop for the five most recent rounds, time to first content, output span and exact input/output counts. Expand a tool for its summary or usage for cache, reasoning and call details. The timer and cumulative answer can update separately. The client controls playback and printing. Append `style galaxy` to restore the default.
 
 Download the [offline design study](preview/starflow.html) and open it locally. It uses synthetic data. Its reader, topic overview and game scenario are concept interactions. The plugin uses native topics and delivers oversized replies in separate parts.
 

@@ -17,6 +17,55 @@ from moonawn_feishu.store import Store
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    def test_group_lead_is_bounded_and_never_blocks_tool_or_final(self):
+        box = Mailbox()
+        with patch("moonawn_feishu.runtime.time.monotonic", return_value=5) as clock:
+            box.delta("**周六")
+            box.tool("one", "terminal", "running")
+            text, tools, _ = box.drain(group_lead=True)
+            self.assertIsNone(text)
+            self.assertEqual(len(tools), 1)
+            clock.return_value = 5.025
+            box.delta("到场率最高。**")
+            self.assertEqual(box.drain(group_lead=True)[0], "**周六到场率最高。**")
+            box.delta(None)
+            box.delta("**慢")
+            self.assertIsNone(box.drain(group_lead=True)[0])
+            clock.return_value = 5.13
+            self.assertEqual(box.drain(group_lead=True)[0], "**慢")
+            box.delta(None)
+            box.delta("**短")
+            box.finish()
+            self.assertEqual(box.drain(group_lead=True)[0], "**短")
+
+    def test_explicit_interim_is_not_lost_or_mixed_into_the_answer(self):
+        box = Mailbox()
+        box.delta("<think>private</think>\n正在核对 token=demo-secret")
+        box.delta(None, interim=True)
+        text, _, _, note = box.drain(include_progress=True)
+        self.assertFalse(text)
+        self.assertIn("正在核对", note)
+        self.assertNotIn("private", note)
+        self.assertNotIn("demo-secret", note)
+        box.delta("前言")
+        box.delta(None, interim=True)
+        box.delta("正文")
+        text, _, _, note = box.drain(include_progress=True)
+        self.assertEqual((text, note), ("正文", ""))
+        box.commentary("<think>private</think>\nNO_REPLY")
+        self.assertFalse(box.drain(include_progress=True)[3])
+
+    async def test_river_first_tool_wakes_the_card_before_any_text(self):
+        runtime = Runtime(self.engine, interval=30)
+        header = dict(style="starflow", edition="river", png="still", tool="wake")
+        session = runtime.begin(replace(self.scope, header=header))
+        session.emit("tool", "read_file", tool_id="a", tool_state="running")
+        self.assertTrue(session.queue.wake.is_set())
+        await session.queue.drain()
+        self.assertTrue(session.phase.card_id)
+        await session.commit("正文")
+        self.assertEqual(session.phase.delivery, "confirmed")
+
     async def test_native_first_public_snapshot_wakes_without_disabling_coalescing(self):
         runtime = Runtime(self.engine, interval=30)
         session = runtime.begin(replace(self.scope, header={"style": "starflow"}))

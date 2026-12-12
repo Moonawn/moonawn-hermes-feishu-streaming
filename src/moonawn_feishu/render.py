@@ -6,7 +6,7 @@ from html import escape
 from copy import deepcopy
 import re
 import math
-from .headers import THEMES, colors, starflow_art, themed_header
+from .headers import RIVER_THEME, THEMES, colors, river_header, starflow_art, themed_header
 from .tool_display import redact_paths
 from .model import Phase, digest
 from .telemetry import (TIMELINE_LIMIT, cache_hit, metric_lines, output_speed, remaining_time_detail,
@@ -350,7 +350,7 @@ def _counter_group(part):
     return label + "\u00a0" + value
 
 
-def usage_panel(metrics, *, minimal=False, flow=False, layered=False):
+def usage_panel(metrics, *, minimal=False, flow=False, layered=False, river=False):
     """Split the scan line from secondary counters for the native Starflow disclosure."""
     usage = metrics.get("usage")
     missing = "未回报" if metrics.get("eta", {}).get("state") == "finished" else "待回报"
@@ -419,7 +419,7 @@ def usage_panel(metrics, *, minimal=False, flow=False, layered=False):
         add("用量", [missing])
         add("缓存", [f"命中 {missing}"])
 
-    if minimal:
+    if minimal and not river:
         model = safe_model_name(metrics.get("model")) or missing
         speed = output_speed(metrics) or ("不可计算" if isinstance(usage, dict) and "output" in usage else missing)
         if not layered or model != missing or output_speed(metrics):
@@ -429,7 +429,7 @@ def usage_panel(metrics, *, minimal=False, flow=False, layered=False):
         add("调用", calls)
     request = []
     model = safe_model_name(metrics.get("model"))
-    if flow and not minimal and model and model != starflow_model(metrics):
+    if flow and not river and not minimal and model and model != starflow_model(metrics):
         request.append("模型 " + model)
     context = metrics.get("request_context")
     if isinstance(context, dict) and isinstance(context.get("input"), int) and isinstance(context.get("limit"), int) and context["limit"] > 0:
@@ -469,7 +469,7 @@ def activity_rows(phase, metrics):
     current = metrics.get("iteration", 0)
     iterations = sorted(set(groups) | set(observations) | ({current} if current else set()))[-TIMELINE_LIMIT:]
     rows, shown = [], 0
-    if metrics.get("progress") and not phase.terminal:
+    if metrics.get("progress") and not phase.terminal and (not phase.river or phase.body):
         from .tool_display import safe_detail
         rows.append(md("进展 · " + literal(safe_detail(metrics["progress"], 180))))
     # Older retained exceptions get a disclosure after the recent rounds.
@@ -545,7 +545,23 @@ def activity_rows(phase, metrics):
         lead = "至少" if phase.tool_count_capped else "已记录"
         rows.append(md(f"<font color='grey'>{lead} {count} 次调用 · 保留 {shown} 项摘要</font>"))
     if phase.native_flow:
-        facts = usage_panel(metrics, minimal=phase.compact_footer, flow=True, layered=True)
+        facts = usage_panel(metrics, minimal=phase.compact_footer, flow=True, layered=True, river=phase.river)
+        if phase.river:
+            # Model and topic identify the trace, not the answer. Show once on opening.
+            details = []
+            title = phase.header.get("title", "")
+            if len(title) > 5:
+                details.append(title)
+            tag = metrics.get("session_tag")
+            if isinstance(tag, str) and re.fullmatch(r"[A-F0-9]{6}", tag):
+                details.append("#" + tag)
+            model = safe_model_name(metrics.get("model"))
+            if model:
+                details.append(model)
+            if phase.compact_footer and phase.body and output_speed(metrics):
+                details.append("均速 " + output_speed(metrics))
+            if details:
+                rows.insert(0, md("<font color='grey'>" + literal("  ·  ".join(details)) + "</font>"))
         if not rows and not facts:
             return [md("<font color='grey'>等待首轮回传</font>")]
         return [*rows, *([{"tag": "hr"}] if facts and rows else []), *facts]
@@ -592,11 +608,43 @@ def stage_display(phase):
     return "待首字", "turquoise", "等待首段回复"
 
 
+def river_summary(phase, metrics, status, tool_running):
+    """One native tap target; only the current action competes with the text."""
+    action = ""
+    if tool_running:
+        tools = [t["label"] for key, t in phase.tools.items() if key != "approval" and t["state"] == "running"]
+        verbs = {"terminal": "执行命令", "read_file": "读取文件", "write_file": "写入文件",
+                 "web_search": "搜索网页", "web_extract": "阅读网页", "delegate_task": "委派任务",
+                 "execute_code": "运行代码", "search_files": "搜索文件", "image_generate": "生成图片"}
+        action = verbs.get(tools[0], "调用工具") if len(tools) == 1 else "并行调用"
+    elif status != "回复中" and not (phase.terminal == "final" and phase.mode == "card"):
+        action = "等待首段" if status == "待首字" else status
+    if phase.identity.phase:
+        action = f"补充 {phase.identity.phase}" + (" · " + action if action else "")
+    loop = "Agentloop" + (f"\u00a0{metrics['iteration']}" if metrics.get("iteration") else "")
+    fields = []
+    if action:
+        color = "red" if phase.terminal == "error" else "orange" if status in {"待选择", "待确认"} else "turquoise"
+        fields.append(f"<font color='{color}'>**{literal(action)}**</font>")
+    fields.append("**" + loop + "**")
+    totals = starflow_line(metrics, minimal=True, reported_only=True)
+    if totals:
+        fields.append(literal(totals))
+    if not phase.compact_footer:
+        hit = cache_hit(metrics.get("usage"))
+        if hit:
+            fields.append("命\u2060中\u00a0" + hit.replace(".00%", "%"))
+        if phase.body and not tool_running and (rate := output_speed(metrics)):
+            fields.append(literal(rate.replace(" ", "\u00a0")))
+    return fields[0] + ("<font color='grey'>　" + " · ".join(fields[1:]) + "</font>" if len(fields) > 1 else "")
+
+
 def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy_key: str = "") -> dict:
     metrics = dict(phase.metrics or {})
     status, tag_color, detail = stage_display(phase)
     waiting = bool(phase.clarify_prompt or phase.status == "waiting" or metrics.get("waiting"))
     tool_running = status == "调用中"
+    river_title = river_summary(phase, metrics, status, tool_running) if phase.river else ""
     if phase.identity.phase:
         status = f"补充答复 {phase.identity.phase} · {status}"
 
@@ -647,8 +695,20 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                 status = status.replace("答复完成", "已完成").replace("待首字", "生成中")
             shade = "green" if phase.terminal == "final" else "grey" if tag_color == "neutral" else tag_color
             badge["content"] = f"<font color='{shade}'>{literal(status)}</font>"
-        elements[0] = themed_header(style, literal(phase.header.get("title", "")), art, badge,
-                                    layout=phase.header_layout, session_tag=session_tag)
+        if phase.river:
+            topic = phase.header.get("title", "")
+            elements[0] = river_header(literal(topic) if len(topic) <= 5 else "", art)
+            # The host's public interim message is transient, never part of the
+            # cumulative answer, the chat summary or the final read-back.
+            if not (phase.body or phase.terminal or waiting) and metrics.get("progress"):
+                from .tool_display import safe_detail
+                note = safe_detail(public_snapshot(metrics["progress"]), 46)
+                if note:
+                    elements.append({**md("<font color='grey'>" + literal(note) + "</font>"),
+                                     "element_id": "live_note"})
+        else:
+            elements[0] = themed_header(style, literal(phase.header.get("title", "")), art, badge,
+                                        layout=phase.header_layout, session_tag=session_tag)
         if short_reply and not starflow:
             elements[0]["padding"] = "2px 8px 2px 8px"
     # A character costs at least one encoded byte. Skip full serialization for
@@ -684,8 +744,9 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
     number = "" if phase.native_flow and not metrics.get("iteration") else f" {loop}"
     title = f"**Agentloop{number}**" + (f"<font color='grey'> · {content}</font>" if line else "")
     rows = activity_rows(phase, metrics)
-    elements.append({"tag": "hr", "element_id": "metrics_rule"})
-    elements.append(disclosure(title, rows, element_id="metrics"))
+    if not phase.river:
+        elements.append({"tag": "hr", "element_id": "metrics_rule"})
+    elements.append(disclosure(river_title or title, rows, element_id="metrics"))
     if flow:
         elements[-1]["header"]["padding"] = "2px 0px 2px 0px"
     if phase.terminal == "final" and phase.mode == "card" and not starflow:
@@ -708,6 +769,10 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
         }}
     if themed and not starflow:
         doc["config"]["style"] = {"color": colors(THEMES[style])}
+    if phase.river:
+        doc["config"]["style"] = {"color": colors(RIVER_THEME)}
+        doc["body"]["vertical_spacing"] = "8px"
+        doc["body"]["padding"] = "10px 12px 10px 12px"
     if large_body or len(json.dumps(doc, ensure_ascii=False).encode()) > CARD_BYTES:
         if phase.terminal and not large_body:
             # Keep a borderline report on its original card. Drop the verbose
@@ -746,8 +811,15 @@ def body_text(card: dict) -> str:
     return next((e["content"] for e in card.get("body", {}).get("elements", []) if e.get("element_id") == "answer"), "")
 
 
-def opening_phrase(text):
+def opening_phrase(text, *, formatted=False):
     """Use an intact first phrase for bursty prose. Never slice Markdown or a code point cluster."""
+    if formatted:
+        # Send a complete, self-contained lead with the scene change. The
+        # remainder can append natively without first painting a blank card.
+        lead = re.match(r"(?:\*\*[^*\r\n\x60\\\[\]<>|]{1,120}\*\*(?=[\s，。！？]|$)"
+                        r"|#{1,6} [^*\r\n\x60\\\[\]<>|]{1,96}(?=\r?\n))", text)
+        if lead:
+            return lead[0]
     match = re.match(r"[A-Za-z0-9\u3400-\u9fff \u3000、（）《》]{3,23}?[。！？，：；,!?]", text)
     if not match:
         match = re.match(r"[\u3400-\u9fff]{10}(?=[\u3400-\u9fff])", text)
