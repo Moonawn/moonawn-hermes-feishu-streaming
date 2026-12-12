@@ -90,6 +90,8 @@ class TurnTelemetry:
     def __init__(self, history=None, run="", clock=time.monotonic):
         self.clock, self.history, self.run = clock, history, run
         self.started, self.ended = clock(), None
+        self.first_body = None
+        self.session_tag = None
         self.lock = threading.RLock()
         self.agent = None
         self.baseline = {}
@@ -107,11 +109,21 @@ class TurnTelemetry:
         self.steps = []
         self._tool_round = {}
 
+    def note_content(self):
+        """Observe the first public snapshot handled by the consumer, never tool activity."""
+        with self.lock:
+            if self.first_body is None and self.ended is None:
+                self.first_body = self.clock()
+
     def attach(self, agent):
         with self.lock:
             if self.agent is not None:
                 return
             self.agent = agent
+            session = getattr(agent, "session_id", None)
+            if isinstance(session, str) and session.strip():
+                # Display only. Never address, select or recover sessions with a short code.
+                self.session_tag = digest(session)[:6].upper()
             self.model = str(getattr(agent, "provider", "")) + "/" + str(getattr(agent, "model", "unknown"))
             self.display_model = safe_model_name(getattr(agent, "model", None))
             self.baseline = {k: int(getattr(agent, name, 0) or 0) for k, name in COUNTERS.items()}
@@ -218,7 +230,12 @@ class TurnTelemetry:
                          "model_active": s["model_end"] is None,
                          "tools_started": s["tools_started"], "tools_done": s["tools_done"],
                          "ended": s["end"] is not None} for s in self.steps]
+            timing = {}
+            if self.first_body is not None:
+                timing = {"first_body_s": round(max(0, self.first_body - self.started), 2),
+                          "output_span_s": round(max(0, now - self.first_body), 2)}
             return {"elapsed": int(elapsed), "iteration": self.iteration,
+                    **timing, **({"session_tag": self.session_tag} if self.session_tag else {}),
                     "model": self.display_model, "output_rate": rate, "rate_basis": "turn_elapsed",
                     "api_calls": counts.get("api_calls") if getattr(self.agent, "session_api_calls", None) is not None else None, "usage": usage,
                     "tools_started": len(self.tool_ids), "tools_done": len(self.completed),
@@ -266,7 +283,7 @@ def output_speed(metrics):
     return f"{rate:,.1f} tok/s" if rate is not None else None
 
 
-def metric_lines(metrics, *, compact=False, minimal=False):
+def metric_lines(metrics, *, compact=False, minimal=False, starflow=False):
     metrics = metrics or {}
     finished = metrics.get("eta", {}).get("state") == "finished"
     missing = "未回报" if finished else "等待回报"
@@ -286,6 +303,10 @@ def metric_lines(metrics, *, compact=False, minimal=False):
     hit = cache_hit(usage)
     cache = f"缓存命中 {hit}" if hit is not None else "缓存 —"
     speed = output_speed(metrics) or "— tok/s"
+    if starflow:
+        hit_label = hit.replace(".00%", "%") if hit else "—"
+        separator = "\n" if compact else " · "
+        return [f"{elapsed} · {model}{separator}{total} Token · 命中 {hit_label} · {speed}"]
     if compact:
         return [f"{elapsed} · {model}\nToken {total} · {cache} · 均速 {speed}"]
     return [f"已耗时 {elapsed} · {model} · Token {total} · {cache} · 输出均速 {speed}"]

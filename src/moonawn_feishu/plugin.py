@@ -354,6 +354,7 @@ class ManagedConsumer:
             if not any(marker.startswith(text.strip()) for marker in ("NO_REPLY", "[SILENT]")):
                 self._metric_activity_at = self._metrics_clock()
                 self._metric_at = min(self._metric_at, self._metric_activity_at + 2)
+                self.telemetry.note_content()
                 if self.trace:
                     self.trace.mark('first_content')
                 self.session.emit("snapshot", text)

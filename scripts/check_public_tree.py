@@ -37,6 +37,8 @@ ASSET_SHA256.update({
     'src/moonawn_feishu/art/atlas.png': 'decc98963545dbf6af5f7d5be1ec40ec2a00bd954fb000b3524633fc8a2e9250',
     'src/moonawn_feishu/art/eclipse.gif': '258a048f164493177ac423b3da38381c9e42e0add57b4a2c5283bb475c313c73',
     'src/moonawn_feishu/art/eclipse.png': '14f4d521dcca40f4337f076eececc8f916fafa8092cb3985bc9a0da925c16951',
+    'src/moonawn_feishu/art/starflow.png': '083d8c14290e91977b695625d2970e5302ac4dfc1a256c0ff149dda93d39db32',
+    'src/moonawn_feishu/art/starflow.gif': '54efd5a0fca7bda5c0eebbb4415694c4397025f61f80fe2c29683b08d1f2ea42',
     'src/moonawn_feishu/art/galaxy.gif': 'e39f3a00bdebfef681208114a487f88b2b6cb6dd9163c7f88765fb186a04ee1b',
     'src/moonawn_feishu/art/galaxy.png': 'b0d38e16ceeb7fd8dd0a92d0eff809238984befc9840adab91bd2fe0f07ebde6',
 })
@@ -62,7 +64,7 @@ def allowed(name):
             or (p.parent.as_posix() == 'tests/fixtures' and p.suffix == '.json')
             or (p.parent.as_posix() == 'docs' and p.name in DOCS)
             or (p.parent.as_posix() == 'scripts' and p.name in SCRIPTS)
-            or name == 'preview/template.html')
+            or name in {'preview/template.html', 'preview/starflow.html'})
 
 
 def main():

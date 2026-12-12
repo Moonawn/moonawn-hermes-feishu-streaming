@@ -144,16 +144,67 @@ def generate_galaxy(animation, still):
                    transparency=0, disposal=2, optimize=False, palette=first.getpalette())
 
 
+
+def generate_starflow(animation, still):
+    """One transparent ribbon, rendered offline. Motion encodes activity only."""
+    width, height = 800, 50
+    palette = [(0, 0, 0), (49, 164, 152), (102, 198, 183), (88, 154, 175),
+               (135, 172, 206), (202, 164, 104), (234, 181, 100), (243, 204, 139)]
+    rng = random.Random(21)
+    dust = [(rng.randrange(30, width-30), rng.uniform(-14, 14)) for _ in range(64)]
+
+    def wave(x):
+        u = x / width
+        return height/2 + 8*math.sin(math.tau*u+.6) + 2*math.cos(13*u+1)
+
+    def frame(t=None):
+        image = Image.new('P', (width, height))
+        image.putpalette([c for rgb in palette for c in rgb] + [0]*(768-3*len(palette)))
+        pen = ImageDraw.Draw(image)
+        for s in (-8, -5, -3, 3, 6, 8, 0):
+            for x in range(12, width-12):
+                u = x/width
+                if s and (x+s) % 5 == 0:
+                    continue
+                y = wave(x) + s*math.sin(math.pi*u)*(.75*math.sin(12*u+s*.05)+.46*math.cos(15*u+1))
+                tone = (2 if s else 1) if u < .59 else (4 if s else 3) if u < .82 else 5
+                pen.line((x, round(y), x, round(y)+(not s)), fill=tone)
+        for x, offset in dust:
+            pen.point((x, round(wave(x)+offset)), fill=4 if offset < 0 else 2)
+        for x, size in [(181, 4), (513, 3), (682, 6)]:
+            y = round(wave(x))
+            pen.polygon([(x-2*size,y),(x-2,y-1),(x,y-size),(x+2,y-1),(x+2*size,y),
+                         (x+2,y+1),(x,y+size),(x-2,y+1)],fill=6 if x>600 else 1)
+        if t is not None:
+            for offset in (0, .49):
+                x = round(((t+offset)%1)*(width+108))-24
+                for i in range(68):
+                    xx = x-i
+                    if 12 <= xx < width-12:
+                        y = round(wave(xx))
+                        r = 3 if i<6 else 2 if i<20 else 1
+                        pen.line((xx, y-r, xx, y+r), fill=(7 if i<6 else 6) if not offset else 2)
+        return image
+
+    frame().save(still, transparency=0)
+    frames = [frame(i/60) for i in range(60)]
+    frames[0].save(animation, save_all=True, append_images=frames[1:], duration=70,
+                   loop=0, transparency=0, disposal=2, optimize=False, palette=frames[0].getpalette())
+
+
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('output',type=Path)
     mode=parser.add_mutually_exclusive_group()
     mode.add_argument('--masthead',action='store_true',help='Generate just the static header PNG')
     mode.add_argument('--static-frame',type=Path,help='Generate an animated galaxy and its matching PNG')
+    mode.add_argument('--starflow',type=Path,help='Generate a starflow GIF paired with this still PNG')
     args=parser.parse_args()
-    for output in (args.output,args.static_frame):
+    for output in (args.output,args.static_frame,args.starflow):
         if output and output.exists():raise FileExistsError(output)
-    if args.masthead:
+    if args.starflow:
+        generate_starflow(args.output, args.starflow)
+    elif args.masthead:
         generate_galaxy(None, args.output)
     elif args.static_frame:
         generate_galaxy(args.output, args.static_frame)

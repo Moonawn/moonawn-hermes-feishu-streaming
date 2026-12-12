@@ -14,6 +14,7 @@ class Theme:
 
 
 THEMES = {
+    "starflow": Theme("星流", "0,0,0", "66,95,115", "22,143,128", "✦"),
     "horizon": Theme("地平晨光", "18,45,45", "242,245,231", "243,200,140", "✦"),
     "lunar": Theme("月相手札", "246,241,229", "68,62,52", "135,110,57", "☾"),
     "orrery": Theme("黄铜星仪", "34,43,49", "245,232,206", "227,189,123", "✧"),
@@ -34,7 +35,7 @@ def column(elements, weight=0):
             "vertical_align": "center", "elements": elements}
 
 
-def themed_header(style, title, art_key, badge, *, layout=3):
+def themed_header(style, title, art_key, badge, *, layout=3, session_tag=""):
     # Title is escaped by the renderer before reaching CardKit Markdown.
     theme = THEMES[style]
     label = {"tag": "markdown", "text_size": "notation",
@@ -48,8 +49,15 @@ def themed_header(style, title, art_key, badge, *, layout=3):
                 for c in unescape(title) if not combining(c))
     separate_title = modern and bool(art_key) and style != "horizon" and units > 10
     inline_title = bool(title) and not separate_title
+    if style == "starflow":
+        # Inherit the native light/dark card surface. The image is transparent.
+        label["content"] = f"**{title}**" if title else "星流"
+        if session_tag:
+            label["content"] += f"  <font color='grey'>#{session_tag}</font>"
     if not art_key:
         columns = [column([label], 1), column([badge])]
+    elif style == "starflow":
+        columns = ([] if separate_title else [column([label])]) + [column([picture], 1), column([badge])]
     elif style == "horizon":
         caption = {**label, "content": label["content"] + "   " + badge["content"]}
         columns = [column([caption, picture], 1)]
@@ -73,5 +81,8 @@ def themed_header(style, title, art_key, badge, *, layout=3):
     if separate_title:
         band = {"tag": "column_set", "flex_mode": "none", "horizontal_spacing": "8px", "columns": columns}
         columns = [{**column([label, band], 1), "vertical_spacing": "2px"}]
+    if style == "starflow":
+        return {"tag": "column_set", "element_id": "status", "flex_mode": "none",
+                "columns": columns, "horizontal_spacing": "8px", "padding": "0px"}
     return {"tag": "column_set", "element_id": "status", "flex_mode": "none", "columns": columns,
             "horizontal_spacing": "8px", "padding": "5px 10px 5px 10px", "background_style": "cus-0"}

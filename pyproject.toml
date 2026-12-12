@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "moonawn-hermes-feishu-streaming"
-version = "0.3.0rc10.dev20"
+version = "0.3.0rc10.dev21"
 description = "Python-native Feishu streaming interaction plugin for Hermes, with sessions, parallel tasks, Agentloop and usage metrics"
 requires-python = ">=3.11"
 dependencies = []

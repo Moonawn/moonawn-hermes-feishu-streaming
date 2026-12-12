@@ -349,6 +349,9 @@ def usage_panel(metrics, *, minimal=False):
         if parts:
             lines.append(f"**{label}**  <font color='grey'>{literal(' · '.join(parts))}</font>")
 
+    if "first_body_s" in metrics:
+        add("时间", ["等首段 " + short_elapsed(metrics["first_body_s"]),
+                    "产出 " + short_elapsed(metrics.get("output_span_s"))])
     if isinstance(usage, dict):
         counts = {k: v for k, v in usage.items() if type(v) is int and v >= 0}
 
@@ -461,7 +464,8 @@ def activity_rows(phase, metrics):
         title = f"<font color='grey'>{number}  {model}  →</font>  {end}"
         if total > len(tools):
             details.append(md(f"保留 {len(tools)} / {total} 项摘要"))
-        expanded = (current <= TIMELINE_LIMIT or iteration == current
+        expanded = ((phase.header.get("style") != "starflow" and
+                     (current <= TIMELINE_LIMIT or iteration == current))
                     or any(t["state"] in {"failed", "running"} for t in tools))
         rows.append(disclosure(title, details, element_id=f"loop_{iteration}", expanded=expanded) if details else md(title))
     if notable:
@@ -474,10 +478,11 @@ def activity_rows(phase, metrics):
     if count > shown or phase.tool_count_capped:
         lead = "至少" if phase.tool_count_capped else "已记录"
         rows.append(md(f"<font color='grey'>{lead} {count} 次调用 · 保留 {shown} 项摘要</font>"))
-    if rows:
-        rows.append({'tag': 'hr'})
-    rows.append(usage_panel(metrics, minimal=phase.compact_footer))
-    return rows
+    usage = usage_panel(metrics, minimal=phase.compact_footer)
+    divider = [{"tag": "hr"}] if rows else []
+    if phase.header.get("style") == "starflow":
+        return [usage, *divider, *rows]
+    return [*rows, *divider, usage]
 
 
 def stage_display(phase):
@@ -525,6 +530,7 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
 
     style = phase.header.get("style", "galaxy")
     themed = style in THEMES
+    starflow = style == "starflow"
     short_reply = (phase.terminal == "final" and phase.mode == "card" and 0 < len(phase.body) <= 60
                    and "\n" not in phase.body and metrics.get("elapsed", 0) <= 8
                    and not phase.tool_count and not phase.tools and not phase.identity.phase
@@ -551,8 +557,15 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                  **({} if short_reply else {"background_style": "cus-0"})}]
     if themed:
         art = (phase.header.get("gif") if animate else "") or phase.header.get("png", "")
-        elements[0] = themed_header(style, literal(phase.header.get("title", "")), art, badge, layout=phase.header_layout)
-        if short_reply:
+        session_tag = metrics.get("session_tag")
+        if not isinstance(session_tag, str) or not re.fullmatch(r"[A-F0-9]{6}", session_tag):
+            session_tag = ""
+        if starflow:
+            shade = "green" if phase.terminal == "final" else "grey" if tag_color == "neutral" else tag_color
+            badge["content"] = f"<font color='{shade}'>{literal(status)}</font>"
+        elements[0] = themed_header(style, literal(phase.header.get("title", "")), art, badge,
+                                    layout=phase.header_layout, session_tag=session_tag)
+        if short_reply and not starflow:
             elements[0]["padding"] = "2px 8px 2px 8px"
     # A character costs at least one encoded byte. Skip full serialization for
     # clearly oversized snapshots. The Phase always retains the complete body.
@@ -567,9 +580,9 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
     if phase.clarify_prompt and not phase.terminal:
         elements.append({"tag": "markdown", "element_id": "clarify_prompt", "content": literal(phase.clarify_prompt),
                          "text_size": "normal_v2"})
-    if detail:
+    if detail and not (starflow and detail == "等待后续输出"):
         continuation = {**md(f"<font color='grey'>{literal(detail)}</font>"), "element_id": "stream_state"}
-        if animate and ripple_key:
+        if animate and ripple_key and not starflow:
             continuation["icon"] = {"tag": "custom_icon", "img_key": ripple_key}
         elements.append(continuation)
     if phase.terminal in {"cancel", "error"}:
@@ -579,27 +592,27 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
         metrics["eta"] = {**metrics.get("eta", {}), "state": "finished"}
     # The summary IS the disclosure header: one footer line, no second panel.
     compact = bool(phase.identity.route.thread)
-    line = metric_lines(metrics, compact=compact, minimal=phase.compact_footer)[0]
+    line = metric_lines(metrics, compact=compact, minimal=phase.compact_footer, starflow=starflow)[0]
     content = literal(line)
     loop = str(metrics["iteration"]) if metrics.get("iteration") else "—" if compact else "待启动"
     title = f"**Agentloop {loop}**<font color='grey'> · {content}</font>"
     rows = activity_rows(phase, metrics)
     elements.append({"tag": "hr", "element_id": "metrics_rule"})
     elements.append(disclosure(title, rows, element_id="metrics"))
-    if phase.terminal == "final" and phase.mode == "card":
+    if phase.terminal == "final" and phase.mode == "card" and not starflow:
         elements[-1]["header"]["title"]["content"] = "✓ " + title
     doc = {"schema": "2.0", "config": {"update_multi": True, "streaming_mode": phase.seal != "closed" and phase.typing,
                                          "summary": {"content": summary_text(phase.body[:1024]) or status},
                                          "streaming_config": {"print_frequency_ms": {"default": 50},
                                                               "print_step": {"default": 2}, "print_strategy": "fast"}},
            "body": {"direction": "vertical", "padding": "12px 12px 10px 12px" if compact else "16px 16px 12px 16px", "vertical_spacing": "4px" if short_reply else "10px", "elements": elements}}
-    if not short_reply:
+    if not short_reply and not starflow:
         doc["config"]["style"] = {"color": {
             "cus-0": {"light_mode": "rgba(29,59,53,1)", "dark_mode": "rgba(34,64,58,1)"},
             "cus-1": {"light_mode": "rgba(247,246,230,1)", "dark_mode": "rgba(247,246,230,1)"},
             "cus-2": {"light_mode": "rgba(235,205,143,1)", "dark_mode": "rgba(235,205,143,1)"},
         }}
-    if themed:
+    if themed and not starflow:
         doc["config"]["style"] = {"color": colors(THEMES[style])}
     if large_body or len(json.dumps(doc, ensure_ascii=False).encode()) > CARD_BYTES:
         if phase.terminal and not large_body:

@@ -28,7 +28,7 @@ def build(output_dir=None):
     for source in sorted((ROOT / 'src/moonawn_feishu').glob('*.py')):
         files['moonawn_feishu/' + source.name] = source
     art = ROOT / 'src/moonawn_feishu/art'
-    for slug in ('galaxy', 'horizon', 'lunar', 'orrery', 'aurora', 'atlas', 'eclipse'):
+    for slug in ('galaxy', 'horizon', 'lunar', 'orrery', 'aurora', 'atlas', 'eclipse', 'starflow'):
         for ext in ('png', 'gif'):
             name = f'{slug}.{ext}'
             files['moonawn_feishu/art/' + name] = art / name

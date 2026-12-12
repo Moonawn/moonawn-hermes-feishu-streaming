@@ -49,8 +49,8 @@ class HeaderTests(unittest.IsolatedAsyncioTestCase):
                                 ("terminal", "error"), ("terminal", "cancel"), ("terminal", "final"),
                                 ("metrics", {"eta": {"state": "finished"}})]:
                 self.assertEqual(images(render(replace(phase, **{attr: value}))), ["img_png"])
-        self.assertEqual(len(signatures), 6)
-        self.assertEqual(self.wire.upload_image.await_count, 12)
+        self.assertEqual(len(signatures), len(THEMES))
+        self.assertEqual(self.wire.upload_image.await_count, 2 * len(THEMES))
 
     async def test_preferences_scoped_cache_failure_and_immutable_continuation(self):
         await self.controls.set_header(self.source, "atlas", "星图笔记")

@@ -135,7 +135,7 @@ class ControlService:
         if slug is None:
             return "可选卡头：" + "、".join(STYLE_LABELS.values())
         if title is not None and (len(title) > 24 or not title.isprintable() or slug == "galaxy"):
-            return "六款新风格支持 1 至 24 字的单行标题。"
+            return "自选风格支持 1 至 24 字的单行标题。"
         async with self.style_lock:
             if slug == "galaxy":
                 header = {}
