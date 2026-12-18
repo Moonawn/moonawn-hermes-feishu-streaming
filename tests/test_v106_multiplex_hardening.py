@@ -363,5 +363,29 @@ class MultiplexRegistrationTests(unittest.TestCase):
                 sys.modules.pop("gateway", None)
 
 
+    def test_record_delivery_obligation_accepts_v106_routing_metadata(self):
+        from moonawn_feishu.plugin import adapter_class
+
+        forwarded = []
+
+        class _Base:
+            async def _record_delivery_obligation(
+                self, event, session_key, text_content, delivery_adapter, is_ephemeral_response,
+                routing_metadata=None,
+            ):
+                forwarded.append(routing_metadata)
+                return "ob_1"
+
+        sub_cls = adapter_class(_Base)
+        inst = sub_cls.__new__(sub_cls)
+        inst._moonawn = None
+        ev = types.SimpleNamespace(message_id="om_1", source=types.SimpleNamespace(chat_id="oc_1"))
+        res = asyncio.run(inst._record_delivery_obligation(
+            ev, "sk_1", "hi", inst, False, routing_metadata={"thread_id": "omt_1"},
+        ))
+        self.assertEqual(res, "ob_1")
+        self.assertEqual(forwarded, [{"thread_id": "omt_1"}])
+
+
 if __name__ == "__main__":
     unittest.main()

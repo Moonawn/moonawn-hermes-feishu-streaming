@@ -758,6 +758,9 @@ def adapter_class(native):
                         merged["edition"] = style
                     else:
                         merged["style"] = style
+                    for art_stage, art_key in (getattr(self, "_moonawn_identity_art", None) or {}).items():
+                        if art_key and not merged.get(art_stage):
+                            merged[art_stage] = art_key
                 header = merged
             return Scope(route, str(session_key), str(inbound_id), header)
 
@@ -793,12 +796,20 @@ def adapter_class(native):
                     store = Store(self._moonawn_home / "moonawn-feishu" / "delivery.db")
                     transport = FeishuTransport(store, LarkSDKWire(self._client, self._run_blocking),
                                                 tenant=self._app_id, bot=self._app_id, profile=self._moonawn_profile)
-                    from .activity_asset import prepare_galaxy, prepare_masthead, prepare_ripple
+                    from .activity_asset import prepare_galaxy, prepare_masthead, prepare_ripple, prepare_theme
                     ripple_key, masthead_key, galaxy_key = await asyncio.gather(
                         prepare_ripple(store, transport.wire, transport.binding),
                         prepare_masthead(store, transport.wire, transport.binding),
                         prepare_galaxy(store, transport.wire, transport.binding),
                     )
+                    self._moonawn_identity_art = {}
+                    default_style = (self._moonawn_identity or {}).get("default_style")
+                    if default_style and default_style != "galaxy":
+                        try:
+                            self._moonawn_identity_art = await prepare_theme(
+                                store, transport.wire, transport.binding, default_style)
+                        except Exception:
+                            self._moonawn_identity_art = {}
                     self._moonawn = Runtime(Engine(store, transport, ripple_key=ripple_key, masthead_key=masthead_key, galaxy_key=galaxy_key))
                     from .controls import ControlService
                     self._moonawn_controls = ControlService(self, store, transport)
@@ -974,7 +985,7 @@ def adapter_class(native):
             return super()._send_retry_is_final(result)
 
         async def _record_delivery_obligation(self, event, session_key, text_content,
-                                               delivery_adapter, is_ephemeral_response):
+                                               delivery_adapter, is_ephemeral_response, **kwargs):
             dispatch = _dispatch.get()
             inbound = getattr(event, "ledger_message_id", None)
             if inbound is None:
@@ -989,7 +1000,7 @@ def adapter_class(native):
                 # and duplicate a card whose ACK was merely delayed/lost.
                 return None
             return await super()._record_delivery_obligation(
-                event, session_key, text_content, delivery_adapter, is_ephemeral_response)
+                event, session_key, text_content, delivery_adapter, is_ephemeral_response, **kwargs)
 
         async def edit_message(self, chat_id, message_id, content, *, finalize=False):
             if self._moonawn is not None:
