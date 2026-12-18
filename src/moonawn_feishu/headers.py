@@ -65,6 +65,66 @@ def compact_identity_header(title, *, identity_label="", status_text="", status_
             "horizontal_spacing": "8px", "padding": "0px", "columns": columns}
 
 
+def studio_scene_header(
+    title,
+    art_key,
+    scene,
+    *,
+    identity_label="",
+    sub_text="",
+    badge_text="",
+    badge_color="green",
+    locale="",
+):
+    """Direction D: Dual-state studio header using existing scene art.
+
+    Live states show the animated GIF ribbon with the active stage label;
+    completed states settle onto the calm still PNG with an integrated Done
+    badge and elapsed duration, keeping height tight and profile identity clear.
+    """
+    native = not scene.background
+    default_brand = "Starflow" if locale == "en" else "心流"
+    brand = identity_label or default_brand
+    sub_color = "grey" if native else "cus-2"
+    mark = f"**{brand}**" if native else f"<font color='cus-1'>**{brand}**</font>"
+    meta_parts = []
+    if title and title != brand and title not in {"心流", "Starflow"}:
+        meta_parts.append(title)
+    if sub_text:
+        meta_parts.append(sub_text)
+    if meta_parts:
+        mark += f"  <font color='{sub_color}'>{' · '.join(meta_parts)}</font>"
+    label = {"tag": "markdown", "text_size": "normal_v2", "content": mark}
+    columns = [column([label], 0 if art_key else 1)]
+    if art_key:
+        picture = {
+            "tag": "img",
+            "img_key": art_key,
+            "alt": {"tag": "plain_text", "content": scene.label},
+            "scale_type": "fit_horizontal",
+            "preview": False,
+        }
+        if native:
+            picture["transparent"] = True
+        columns.append(column([picture], 1))
+    if badge_text:
+        tag_el = {
+            "tag": "markdown",
+            "text_size": "notation",
+            "content": f"<text_tag color='{badge_color}'>{badge_text}</text_tag>",
+        }
+        columns.append(column([tag_el], 0))
+    row = {"tag": "column_set", "element_id": "status", "flex_mode": "none", "columns": columns}
+    if native:
+        return {**row, "horizontal_spacing": "8px", "padding": "2px 0px 2px 0px"}
+    return {
+        **row,
+        "background_style": "cus-0",
+        "horizontal_spacing": "8px",
+        "padding": "4px 10px 4px 12px",
+    }
+
+
 def scene_header(title, art_key, scene, *, identity_label="", locale=""):
     """Native label, variable width art. Never bake the topic or any text into the GIF."""
     native = not scene.background

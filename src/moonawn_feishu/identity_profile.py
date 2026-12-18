@@ -112,6 +112,15 @@ def resolve_profile_identity(
     else:
         transient_banner = bool(raw_transient)
 
+    raw_header_mode = (
+        source_env.get("MOONAWN_FEISHU_HEADER_MODE")
+        or file_cfg.get("header_mode")
+        or ""
+    )
+    header_mode = str(raw_header_mode).strip().lower()
+    if header_mode not in {"studio", "classic"}:
+        header_mode = ""
+
     if profile_name != "default":
         if not label:
             label = sanitize_identity_label(profile_name)
@@ -127,4 +136,6 @@ def resolve_profile_identity(
         result["locale"] = locale
     if transient_banner:
         result["transient_banner"] = True
+    if header_mode:
+        result["header_mode"] = header_mode
     return result

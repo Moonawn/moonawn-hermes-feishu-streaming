@@ -133,6 +133,45 @@ class IdentityAndDelegationTests(unittest.TestCase):
         self.assertNotIn("img_still", header_json)
         self.assertIn("**月芒**", header_json)
 
+    def test_studio_dual_state_header_transitions_from_gif_to_settled_done_badge(self):
+        route = Route("app_1", "app_1", "prof_1", "oc_1")
+        phase = Phase(Identity(route, "turn-studio"))
+        phase.header = {
+            "style": "starflow", "edition": "veil",
+            "identity_label": "月芒", "locale": "en", "header_mode": "studio",
+            "png": "img_still", "gif": "img_wait", "tool": "img_tool", "write": "img_write",
+        }
+        phase.body = ""
+        # Live thinking: animated GIF + blue Thinking tag, live telemetry stays column_set-free.
+        live_card = render(phase)
+        live_hdr = json.dumps(live_card["body"]["elements"][0], ensure_ascii=False)
+        self.assertIn("img_wait", live_hdr)
+        self.assertIn("Thinking", live_hdr)
+        live_metrics = json.dumps(live_card["body"]["elements"][-1], ensure_ascii=False)
+        self.assertNotIn('"column_set"', live_metrics)
+
+        # Completed: settled still PNG + green ✓ Done badge + elapsed duration + 3-column KPI grid.
+        phase.terminal = "final"
+        phase.body = "All good."
+        phase.metrics = {
+            "elapsed": 65, "elapsed_s": 65.2, "iteration": 6, "session_tag": "1130F5",
+            "model": "gpt-6.3-astra", "output_rate": 17.7, "rate_basis": "turn_elapsed",
+            "api_calls": 6, "tools_started": 13, "tools_done": 13, "cache_warm_s": 1750,
+            "request_context": {"input": 155402, "limit": 272000}, "reasoning_effort": "high",
+            "usage": {"input": 896471, "output": 1153, "cache_read": 873022, "cache_write": 0, "reasoning": 11},
+        }
+        done_card = render(phase)
+        done_hdr = json.dumps(done_card["body"]["elements"][0], ensure_ascii=False)
+        self.assertIn("img_still", done_hdr)
+        self.assertIn("✓ Done", done_hdr)
+        self.assertIn("**月芒**", done_hdr)
+        self.assertIn("1m05s", done_hdr)
+        done_metrics = json.dumps(done_card["body"]["elements"][-1], ensure_ascii=False)
+        self.assertIn('"column_set"', done_metrics)
+        self.assertIn("CONTEXT", done_metrics)
+        self.assertIn("CACHE", done_metrics)
+        self.assertIn("TOKENS", done_metrics)
+
     def test_english_visual_kpi_dashboard_replaces_chinese_chrome(self):
         route = Route("app_1", "app_1", "prof_1", "oc_1")
         phase = Phase(Identity(route, "turn-en"))
@@ -152,11 +191,11 @@ class IdentityAndDelegationTests(unittest.TestCase):
         text = json.dumps(card, ensure_ascii=False)
         self.assertIn("Done", text)
         self.assertIn("Loop", text)
-        self.assertIn("Context", text)
-        self.assertIn("Cache", text)
-        self.assertIn("Tokens", text)
+        self.assertIn("CONTEXT", text)
+        self.assertIn("CACHE", text)
+        self.assertIn("TOKENS", text)
         self.assertIn("█", text)
-        self.assertIn("warm 29m10s", text)
+        self.assertIn("warm 29m", text)
         self.assertNotIn("用量", text)
         self.assertNotIn("缓存热态", text)
         self.assertNotIn("最近输入", text)

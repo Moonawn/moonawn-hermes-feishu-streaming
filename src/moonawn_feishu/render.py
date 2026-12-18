@@ -6,7 +6,8 @@ from html import escape
 from copy import deepcopy
 import re
 import math
-from .headers import SCENES, THEMES, colors, compact_identity_header, scene_header, starflow_art, themed_header
+from .headers import (SCENES, THEMES, colors, compact_identity_header, scene_header,
+                      starflow_art, studio_scene_header, themed_header)
 from .tool_display import redact_paths
 from .model import Phase, digest
 from .telemetry import (TIMELINE_LIMIT, cache_hit, metric_lines, output_speed, remaining_time_detail,
@@ -516,6 +517,66 @@ def _en_tool_rows(tools, terminal, *, show_round=False, summary_in_header=False)
     return rows
 
 
+def _en_kpi_grid(phase, metrics):
+    """3-column CardKit 2.0 KPI grid for settled/final cards (full PUT only, never PATCH)."""
+    cols = []
+    context = metrics.get("request_context")
+    if isinstance(context, dict) and isinstance(context.get("input"), int) and isinstance(context.get("limit"), int) and context["limit"] > 0:
+        used, limit = context["input"], context["limit"]
+        ratio = used / limit
+        effort = f" · {metrics['reasoning_effort']}" if metrics.get("reasoning_effort") else ""
+        cols.append({
+            "tag": "column", "width": "weighted", "weight": 1, "vertical_align": "top",
+            "elements": [md(
+                f"<font color='grey'>CONTEXT</font>\n"
+                f"**{ratio:.0%}**{literal(effort)}\n"
+                f"<font color='grey'>{_short_tok(used)} / {_short_tok(limit)}</font>\n"
+                f"`{_meter(ratio)}`"
+            )],
+        })
+
+    usage = metrics.get("usage")
+    counts = {k: v for k, v in usage.items() if type(v) is int and v >= 0} if isinstance(usage, dict) else {}
+    if {"input", "cache_read"} <= counts.keys() and counts["input"] > 0:
+        ratio = counts["cache_read"] / counts["input"]
+        sub_parts = [f"{_short_tok(counts['cache_read'])} read"]
+        if isinstance(metrics.get("cache_warm_s"), int) and metrics["cache_warm_s"] > 0:
+            ws = metrics["cache_warm_s"]
+            sub_parts.append(f"warm {ws // 60}m" if ws >= 60 else f"warm {ws}s")
+        cols.append({
+            "tag": "column", "width": "weighted", "weight": 1, "vertical_align": "top",
+            "elements": [md(
+                f"<font color='grey'>CACHE</font>\n"
+                f"<font color='green'>**{ratio:.1%}**</font>\n"
+                f"<font color='grey'>{' · '.join(sub_parts)}</font>\n"
+                f"`{_meter(ratio)}`"
+            )],
+        })
+
+    if {"input", "output"} <= counts.keys():
+        tot = counts["input"] + counts["output"]
+        extra = []
+        if phase.body and (rate := output_speed(metrics)):
+            extra.append(rate)
+        if counts.get("reasoning", 0) > 0:
+            extra.append(f"{counts['reasoning']:,} think")
+        tail = f"\n<font color='grey'>{literal(' · '.join(extra))}</font>" if extra else ""
+        cols.append({
+            "tag": "column", "width": "weighted", "weight": 1, "vertical_align": "top",
+            "elements": [md(
+                f"<font color='grey'>TOKENS</font>\n"
+                f"**{_short_tok(tot)}**\n"
+                f"<font color='grey'>{_short_tok(counts['input'])} in · {_short_tok(counts['output'])} out</font>"
+                + tail
+            )],
+        })
+
+    if len(cols) >= 2:
+        return {"tag": "column_set", "element_id": "usage_summary", "flex_mode": "none",
+                "horizontal_spacing": "12px", "columns": cols}
+    return None
+
+
 def _en_activity_rows(phase, metrics):
     """Intuitive, scannable English telemetry dashboard + compact execution timeline."""
     rows = []
@@ -536,48 +597,57 @@ def _en_activity_rows(phase, metrics):
     if meta:
         rows.append(md("<font color='grey'>" + literal("  ·  ".join(meta)) + "</font>"))
 
-    kpi_lines = []
-    context = metrics.get("request_context")
-    if isinstance(context, dict) and isinstance(context.get("input"), int) and isinstance(context.get("limit"), int) and context["limit"] > 0:
-        used, limit = context["input"], context["limit"]
-        ratio = used / limit
-        bar = _meter(ratio)
-        parts = [f"`{bar}` {ratio:.0%}", f"{_short_tok(used)} / {_short_tok(limit)}"]
-        if metrics.get("reasoning_effort"):
-            parts.append(f"effort: {metrics['reasoning_effort']}")
-        kpi_lines.append("**Context**　" + " · ".join(parts))
-
-    usage = metrics.get("usage")
-    if isinstance(usage, dict):
-        counts = {k: v for k, v in usage.items() if type(v) is int and v >= 0}
-        if {"input", "cache_read"} <= counts.keys() and counts["input"] > 0:
-            ratio = counts["cache_read"] / counts["input"]
+    # Settled/final cards use a 3-column KPI grid (full-card PUT).
+    # Live cards use compact bars so PATCH /elements/metrics stays column_set-free.
+    kpi_grid = _en_kpi_grid(phase, metrics) if phase.terminal else None
+    if kpi_grid is not None:
+        rows.append(kpi_grid)
+        if isinstance(metrics.get("plan_gauge"), str) and metrics["plan_gauge"].strip():
+            gauge = metrics["plan_gauge"].strip().replace("周 ", "7d ")
+            rows.append(md("<font color='grey'>**Quota**  " + literal(gauge[:40]) + "</font>"))
+    else:
+        kpi_lines = []
+        context = metrics.get("request_context")
+        if isinstance(context, dict) and isinstance(context.get("input"), int) and isinstance(context.get("limit"), int) and context["limit"] > 0:
+            used, limit = context["input"], context["limit"]
+            ratio = used / limit
             bar = _meter(ratio)
-            cache_parts = [f"`{bar}` {ratio:.1%}", f"{_short_tok(counts['cache_read'])} read"]
-            if "cache_write" in counts:
-                miss = counts["input"] - counts["cache_read"] - counts["cache_write"]
-                if miss >= 0:
-                    cache_parts.append(f"{_short_tok(miss)} miss")
-            if isinstance(metrics.get("cache_warm_s"), int) and metrics["cache_warm_s"] > 0:
-                ws = metrics["cache_warm_s"]
-                wlabel = f"{ws // 60}m{ws % 60:02d}s" if ws >= 60 else f"{ws}s"
-                cache_parts.append(f"warm {wlabel}")
-            kpi_lines.append("**Cache**　　" + " · ".join(cache_parts))
-        if {"input", "output"} <= counts.keys():
-            tot = counts["input"] + counts["output"]
-            tok_parts = [f"{_short_tok(tot)} total", f"{_short_tok(counts['input'])} in", f"{_short_tok(counts['output'])} out"]
-            if counts.get("reasoning", 0) > 0:
-                tok_parts.append(f"{counts['reasoning']:,} think")
-            if phase.body and (rate := output_speed(metrics)):
-                tok_parts.append(rate)
-            kpi_lines.append("**Tokens**　 " + " · ".join(tok_parts))
+            parts = [f"`{bar}` {ratio:.0%}", f"{_short_tok(used)} / {_short_tok(limit)}"]
+            if metrics.get("reasoning_effort"):
+                parts.append(f"effort: {metrics['reasoning_effort']}")
+            kpi_lines.append("**Context**　" + " · ".join(parts))
 
-    if isinstance(metrics.get("plan_gauge"), str) and metrics["plan_gauge"].strip():
-        gauge = metrics["plan_gauge"].strip().replace("周 ", "7d ")
-        kpi_lines.append("**Quota**　　" + literal(gauge[:40]))
+        usage = metrics.get("usage")
+        if isinstance(usage, dict):
+            counts = {k: v for k, v in usage.items() if type(v) is int and v >= 0}
+            if {"input", "cache_read"} <= counts.keys() and counts["input"] > 0:
+                ratio = counts["cache_read"] / counts["input"]
+                bar = _meter(ratio)
+                cache_parts = [f"`{bar}` {ratio:.1%}", f"{_short_tok(counts['cache_read'])} read"]
+                if "cache_write" in counts:
+                    miss = counts["input"] - counts["cache_read"] - counts["cache_write"]
+                    if miss >= 0:
+                        cache_parts.append(f"{_short_tok(miss)} miss")
+                if isinstance(metrics.get("cache_warm_s"), int) and metrics["cache_warm_s"] > 0:
+                    ws = metrics["cache_warm_s"]
+                    wlabel = f"{ws // 60}m{ws % 60:02d}s" if ws >= 60 else f"{ws}s"
+                    cache_parts.append(f"warm {wlabel}")
+                kpi_lines.append("**Cache**　　" + " · ".join(cache_parts))
+            if {"input", "output"} <= counts.keys():
+                tot = counts["input"] + counts["output"]
+                tok_parts = [f"{_short_tok(tot)} total", f"{_short_tok(counts['input'])} in", f"{_short_tok(counts['output'])} out"]
+                if counts.get("reasoning", 0) > 0:
+                    tok_parts.append(f"{counts['reasoning']:,} think")
+                if phase.body and (rate := output_speed(metrics)):
+                    tok_parts.append(rate)
+                kpi_lines.append("**Tokens**　 " + " · ".join(tok_parts))
 
-    if kpi_lines:
-        rows.append({**md("\n".join(kpi_lines)), "element_id": "usage_summary"})
+        if isinstance(metrics.get("plan_gauge"), str) and metrics["plan_gauge"].strip():
+            gauge = metrics["plan_gauge"].strip().replace("周 ", "7d ")
+            kpi_lines.append("**Quota**　　" + literal(gauge[:40]))
+
+        if kpi_lines:
+            rows.append({**md("\n".join(kpi_lines)), "element_id": "usage_summary"})
 
     step_rows = []
     groups = {}
@@ -904,10 +974,54 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
         if phase.scene_flow:
             topic = phase.header.get("title", "")
             scene = SCENES[phase.header["edition"]]
+            studio_mode = phase.header.get("header_mode") == "studio"
             if transient_done:
                 elements[0] = compact_identity_header(
                     literal(topic) if len(topic) <= 12 else "",
                     identity_label=identity_label,
+                )
+            elif studio_mode:
+                elapsed_s = metrics.get("elapsed_s", metrics.get("elapsed"))
+                if isinstance(elapsed_s, (int, float)) and elapsed_s >= 60:
+                    elapsed_txt = f"{int(elapsed_s) // 60}m{int(elapsed_s) % 60:02d}s"
+                elif elapsed_s is not None:
+                    elapsed_txt = short_elapsed(elapsed_s)
+                else:
+                    elapsed_txt = ""
+                if phase.terminal == "final":
+                    badge_txt = "✓ Done" if en else "✓ 已完成"
+                    badge_col = "green"
+                    sub_txt = elapsed_txt
+                elif phase.terminal == "error":
+                    badge_txt = "Failed" if en else "失败"
+                    badge_col = "red"
+                    sub_txt = elapsed_txt
+                elif phase.terminal == "cancel":
+                    badge_txt = "Stopped" if en else "已停止"
+                    badge_col = "neutral"
+                    sub_txt = elapsed_txt
+                elif tool_running:
+                    running_tools = [t["label"] for k, t in phase.tools.items() if k != "approval" and t["state"] == "running"]
+                    badge_txt = "Running" if en else "调用中"
+                    badge_col = "orange"
+                    sub_txt = (safe_tool_label(running_tools[0])[:16] + "…") if len(running_tools) == 1 else (f"{len(running_tools)} tools…" if en else f"{len(running_tools)} 项调用…")
+                elif phase.body:
+                    badge_txt = "Streaming" if en else "输出中"
+                    badge_col = "turquoise"
+                    sub_txt = ""
+                else:
+                    badge_txt = "Thinking" if en else "思考中"
+                    badge_col = "blue"
+                    sub_txt = ""
+                elements[0] = studio_scene_header(
+                    literal(topic) if len(topic) <= 8 else "",
+                    art,
+                    scene,
+                    identity_label=identity_label,
+                    sub_text=literal(sub_txt),
+                    badge_text=literal(badge_txt),
+                    badge_color=badge_col,
+                    locale=locale,
                 )
             else:
                 elements[0] = scene_header(literal(topic) if len(topic) <= 5 else "", art, scene,
