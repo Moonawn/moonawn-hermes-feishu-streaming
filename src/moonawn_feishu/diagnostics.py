@@ -48,6 +48,8 @@ class Diagnostics:
         self.task = None
         self._writer = None
         self.skipped_writes = 0
+        self.idle_writes_skipped = 0
+        self._dirty = True
         self.loop_stalls = deque(maxlen=16)
         self.stop = asyncio.Event()
 
@@ -61,6 +63,8 @@ class Diagnostics:
             self.samples.setdefault(stage, deque(maxlen=128)).append(ms)
             self.counts[stage] = self.counts.get(stage, 0) + 1
             self.maxima[stage] = max(self.maxima.get(stage, 0), ms)
+            if stage != 'health_write':
+                self._dirty = True
         trace = current_trace()
         if trace is not None and stage != 'health_write':
             trace.record(stage, seconds)
@@ -113,7 +117,11 @@ class Diagnostics:
             if self._writer is None or self._writer.done():
                 if self._writer is not None:
                     await self._writer
-                self._writer = asyncio.create_task(self._write_async())
+                if self._dirty:
+                    self._dirty = False
+                    self._writer = asyncio.create_task(self._write_async())
+                else:
+                    self.idle_writes_skipped += 1
             else:
                 self.skipped_writes += 1
             before = self.clock()

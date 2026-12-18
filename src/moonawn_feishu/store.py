@@ -17,7 +17,7 @@ APPLICATION_ID = 0x4D4F4F4E
 
 
 class Store:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, synchronous: str = "NORMAL"):
         self.observe = None
         self.path = Path(path)
         if self.path.is_symlink():
@@ -39,9 +39,12 @@ class Store:
             self._owner.close()
             raise ValueError("refusing to use an unrelated database")
         os.chmod(path, 0o600)
+        sync_mode = "FULL" if str(synchronous).upper() == "FULL" else "NORMAL"
         self.db.execute(f"PRAGMA application_id={APPLICATION_ID}")
-        self.db.execute("PRAGMA journal_mode=DELETE")
-        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.execute("PRAGMA busy_timeout=5000")
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute(f"PRAGMA synchronous={sync_mode}")
+        self.db.execute("PRAGMA wal_autocheckpoint=200")
         self.db.execute("CREATE TABLE IF NOT EXISTS phases (key TEXT PRIMARY KEY, state TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS operations (key TEXT PRIMARY KEY, state TEXT NOT NULL)")
         self.db.commit()

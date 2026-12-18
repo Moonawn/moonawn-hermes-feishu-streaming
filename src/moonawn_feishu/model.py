@@ -96,6 +96,8 @@ class Phase:
     updated_at: float = field(default_factory=time.time)
     archived: bool = False
     preview_retired: bool = False
+    card_created_at: float = 0.0
+    stream_reopened_at: float = 0.0
     header: dict = field(default_factory=dict)
     header_layout: int = 6
     # Only bounded ephemeral replay protection; final state is durably frozen.

@@ -42,11 +42,27 @@ def safe_detail(value, limit=240):
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def _delegate_preview(args):
+    """Public child-profile/role label only; never expose delegated prompt text."""
+    if not isinstance(args, dict):
+        return "↳ 委派子体"
+    parts = []
+    target = safe_detail(args.get("profile") or args.get("target_profile") or args.get("route") or "", 32)
+    role = safe_detail(args.get("role") or args.get("agent_type") or args.get("type_name") or "", 32)
+    if target:
+        parts.append(f"子体 {target}")
+    if role and role != target:
+        parts.append(role)
+    return "↳ 委派 " + " · ".join(parts) if parts else "↳ 委派子体"
+
+
 def native_preview(tool_name, args):
     # These fields can be source code, stored memory or typed credentials.
     # Native names/status remain visible without copying their payloads.
     if tool_name in {"memory", "session_search", "session_recall", "execute_code", "browser_exec", "browser_type"}:
         return ""
+    if tool_name == "delegate_task":
+        return _delegate_preview(args)
     try:
         from agent.display import prepare_tool_preview
         display_args = args
@@ -89,6 +105,8 @@ def native_outcome(tool_name, result):
 
 def native_action(tool_name):
     """Use Hermes' public action label; never infer purpose from private text."""
+    if tool_name == "delegate_task":
+        return "委派子体"
     try:
         from agent.display import get_tool_verb
         return safe_detail(get_tool_verb(tool_name), 72)

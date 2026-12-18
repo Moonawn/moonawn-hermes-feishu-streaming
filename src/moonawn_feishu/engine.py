@@ -12,7 +12,10 @@ from .render import (CardBudgetExceeded, body_text, chunks, feishu_markdown_proj
 from .store import Store
 from .diagnostics import measure, observe
 from .trace import trace_scope, current_trace
-from .transport import Observation, RateLimited, Ref, Rejected, Transport, Unavailable, UnknownOutcome
+from .transport import (Observation, RateLimited, Ref, Rejected, StreamSessionExpired,
+                        Transport, Unavailable, UnknownOutcome)
+
+STREAM_RENEW_AGE_SECONDS = 540.0
 
 
 class Engine:
@@ -95,6 +98,7 @@ class Engine:
             p = self.phases[key]
             if p.archived or p.delivery in {"withdrawn", "attention"} or self.clock() < p.retry_after:
                 return p
+            before_state = p.encode()
             # A recovery/coalescing worker may have queued before the final
             # writer committed. Recheck under the same lock: settled immutable
             # content needs neither another GET nor another final-style write.
@@ -145,7 +149,8 @@ class Engine:
                 if p.terminal or p.delivery != "pending" or p.mode != "card":
                     self._flow_frames.pop(key, None)
                     self._panel_rejected.discard(key)
-                self.store.save(p)
+                if p.encode() != before_state:
+                    self.store.save(p)
                 trace = current_trace()
                 if trace:
                     if p.delivery == 'confirmed':
@@ -266,6 +271,7 @@ class Engine:
                     await self._text(p)
                 return
             p.card_id, p.message_id = ref.card_id, ref.message_id
+            p.card_created_at = self.clock()
             if not terminal_frame:
                 self._live_previews.add(p.identity.key)
             trace = current_trace()
@@ -292,6 +298,20 @@ class Engine:
                     self.store.save(p)
                     await self._text(p)
                 return
+            if (not terminal_frame and p.seal == "open" and p.typing and p.card_created_at > 0
+                    and hasattr(self.transport, "reopen_streaming")
+                    and self.clock() - max(p.card_created_at, p.stream_reopened_at) >= STREAM_RENEW_AGE_SECONDS):
+                p.sequence += 1
+                self.store.save(p)
+                seq = await self.transport.reopen_streaming(route, ref, card, p.sequence)
+                if isinstance(seq, int) and seq > p.sequence:
+                    p.sequence = seq
+                p.stream_reopened_at = self.clock()
+                p.diagnostic = "stream_session_renewed"
+                p.clarify_ack = prompt_hash
+                p.last_render_hash = render_hash
+                p.last_structure_hash = structure_hash
+                return
             p.sequence += 1
             if p.terminal:
                 p.update_attempts += 1
@@ -304,13 +324,30 @@ class Engine:
                             return
                         p.sequence += 1
                         self.store.save(p)
-                        await self.transport.update(route, ref, card, p.sequence)
+                        seq = await self.transport.update(route, ref, card, p.sequence)
+                        if isinstance(seq, int) and seq > p.sequence:
+                            p.sequence = seq
                 elif (not p.terminal and p.typing and p.last_structure_hash == structure_hash
                         and hasattr(self.transport, "update_body") and (not live or
                         (previous and body_text(card).startswith(body_text(previous))))):
-                    await self.transport.update_body(route, ref, body_text(card), p.sequence)
+                    seq = await self.transport.update_body(route, ref, body_text(card), p.sequence)
+                    if isinstance(seq, int) and seq > p.sequence:
+                        p.sequence = seq
                 else:
-                    await self.transport.update(route, ref, card, p.sequence)
+                    seq = await self.transport.update(route, ref, card, p.sequence)
+                    if isinstance(seq, int) and seq > p.sequence:
+                        p.sequence = seq
+            except StreamSessionExpired:
+                if hasattr(self.transport, "reopen_streaming"):
+                    p.sequence += 1
+                    self.store.save(p)
+                    seq = await self.transport.reopen_streaming(route, ref, card, p.sequence)
+                    if isinstance(seq, int) and seq > p.sequence:
+                        p.sequence = seq
+                    p.stream_reopened_at = self.clock()
+                    p.diagnostic = "stream_session_reopened_after_200850"
+                else:
+                    raise
             except RateLimited:
                 if terminal_frame:
                     p.update_attempts -= 1
@@ -378,8 +415,10 @@ class Engine:
         if not changes:
             return True
         try:
-            await self.transport.update_metrics(p.identity.route, ref, changes, p.sequence)
-        except RateLimited:
+            seq = await self.transport.update_metrics(p.identity.route, ref, changes, p.sequence)
+            if isinstance(seq, int) and seq > p.sequence:
+                p.sequence = seq
+        except (RateLimited, StreamSessionExpired):
             raise
         except Rejected:
             self._panel_rejected.add(p.identity.key)
@@ -404,7 +443,9 @@ class Engine:
         p.sequence += 1
         self.store.save(p)
         try:
-            await self.transport.update_body(p.identity.route, ref, text, p.sequence)
+            seq = await self.transport.update_body(p.identity.route, ref, text, p.sequence)
+            if isinstance(seq, int) and seq > p.sequence:
+                p.sequence = seq
         except RateLimited:
             raise
         except Rejected:
@@ -422,7 +463,9 @@ class Engine:
         p.seal = "unknown"
         self.store.save(p)
         try:
-            await self.transport.close(p.identity.route, Ref(p.card_id, p.message_id), p.sequence)
+            seq = await self.transport.close(p.identity.route, Ref(p.card_id, p.message_id), p.sequence)
+            if isinstance(seq, int) and seq > p.sequence:
+                p.sequence = seq
             p.seal = "closed"
         except RateLimited:
             p.seal = prior_seal

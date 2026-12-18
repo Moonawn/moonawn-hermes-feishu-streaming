@@ -425,18 +425,28 @@ def usage_panel(metrics, *, minimal=False, flow=False, layered=False, scene=Fals
         if not layered or model != missing or output_speed(metrics):
             add("执行", [f"模型 {model}", f"输出均速 {speed}"])
 
+    if isinstance(metrics.get("cache_warm_s"), int) and metrics["cache_warm_s"] > 0:
+        warm_s = metrics["cache_warm_s"]
+        warm_label = f"{warm_s // 60}m{warm_s % 60:02d}s" if warm_s >= 60 else f"{warm_s}s"
+        lines.append(f"**缓存热态**　余 {warm_label}")
+
     if not flow or layered:
         add("调用", calls)
     request = []
     model = safe_model_name(metrics.get("model"))
     if flow and not scene and not minimal and model and model != starflow_model(metrics):
         request.append("模型 " + model)
+    fallback_model = safe_model_name(metrics.get("fallback_model"))
+    if fallback_model:
+        request.append("降级 " + fallback_model)
     context = metrics.get("request_context")
     if isinstance(context, dict) and isinstance(context.get("input"), int) and isinstance(context.get("limit"), int) and context["limit"] > 0:
         used, limit = context["input"], context["limit"]
         request.append(f"最近输入 {used:,} / {limit:,}（{used / limit:.1%}）")
     if metrics.get("reasoning_effort"):
         request.append(f"推理强度 {metrics['reasoning_effort']}")
+    if isinstance(metrics.get("plan_gauge"), str) and metrics["plan_gauge"].strip():
+        request.append("额度 " + literal(metrics["plan_gauge"].strip()[:40]))
     add("请求", request)
     if layered:
         result = [md(row) for row in overview]
@@ -656,8 +666,10 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                    and "\n" not in phase.body and metrics.get("elapsed", 0) <= 8
                    and not phase.tool_count and not phase.tools and not phase.identity.phase
                    and metrics.get("iteration", 0) in (0, 1))
-    brand = md("<font color='green'>✦</font>  **HERMES**" if short_reply else
-               "<font color='cus-2'>✦</font>  <font color='cus-1'>**HERMES**</font>")
+    identity_label = literal(phase.header.get("identity_label", "")) if phase.header.get("identity_label") else ""
+    brand_name = identity_label or "HERMES"
+    brand = md(f"<font color='green'>✦</font>  **{brand_name}**" if short_reply else
+               f"<font color='cus-2'>✦</font>  <font color='cus-1'>**{brand_name}**</font>")
     brand["text_size"] = "notation" if short_reply else "normal_v2"
     columns = [{"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center",
                 "elements": [brand]}]
@@ -698,7 +710,8 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
         if phase.scene_flow:
             topic = phase.header.get("title", "")
             scene = SCENES[phase.header["edition"]]
-            elements[0] = scene_header(literal(topic) if len(topic) <= 5 else "", art, scene)
+            elements[0] = scene_header(literal(topic) if len(topic) <= 5 else "", art, scene,
+                                       identity_label=identity_label)
             # The host's public interim message is transient, never part of the
             # cumulative answer, the chat summary or the final read-back.
             if not (phase.body or phase.terminal or waiting) and metrics.get("progress"):
@@ -709,7 +722,8 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                                      "element_id": "live_note"})
         else:
             elements[0] = themed_header(style, literal(phase.header.get("title", "")), art, badge,
-                                        layout=phase.header_layout, session_tag=session_tag)
+                                        layout=phase.header_layout, session_tag=session_tag,
+                                        identity_label=identity_label)
         if short_reply and not starflow:
             elements[0]["padding"] = "2px 8px 2px 8px"
     # A character costs at least one encoded byte. Skip full serialization for

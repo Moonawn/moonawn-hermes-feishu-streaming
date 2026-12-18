@@ -51,11 +51,12 @@ def column(elements, weight=0):
             "vertical_align": "center", "elements": elements}
 
 
-def scene_header(title, art_key, scene):
+def scene_header(title, art_key, scene, *, identity_label=""):
     """Native label, variable width art. Never bake the topic or any text into the GIF."""
     native = not scene.background
-    mark = "**心流**" if native else "<font color='cus-1'>\u2002**心流**</font>"
-    if title and title != "心流":
+    brand = identity_label or "心流"
+    mark = f"**{brand}**" if native else f"<font color='cus-1'>\u2002**{brand}**</font>"
+    if title and title != brand and title != "心流":
         mark += f"  <font color='{'grey' if native else 'cus-2'}'>{title}</font>"
     label = {"tag": "markdown", "text_size": "normal_v2", "content": mark}
     columns = [column([label], 0 if art_key else 1)]
@@ -85,12 +86,13 @@ def starflow_art(header, *, terminal, waiting, animate, tool_running, has_body):
     return header.get(stage) or header.get("gif") or still
 
 
-def themed_header(style, title, art_key, badge, *, layout=4, session_tag=""):
+def themed_header(style, title, art_key, badge, *, layout=4, session_tag="", identity_label=""):
     # Title is escaped by the renderer before reaching CardKit Markdown.
     theme = THEMES[style]
+    heading = f"{identity_label} · {title}" if identity_label and title and title != identity_label else (identity_label or title)
     label = {"tag": "markdown", "text_size": "notation",
              "content": f"<font color='cus-2'>{theme.mark}</font>" +
-                        (f"  <font color='cus-1'>**{title}**</font>" if title else "")}
+                        (f"  <font color='cus-1'>**{heading}**</font>" if heading else "")}
     caption = "星流" if style == "starflow" and layout < 4 else theme.label
     picture = {"tag": "img", "img_key": art_key, "alt": {"tag": "plain_text", "content": caption},
                "scale_type": "fit_horizontal", "transparent": True, "preview": False}

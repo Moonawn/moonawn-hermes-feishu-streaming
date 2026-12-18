@@ -19,7 +19,8 @@ from .model import Conflict, Route, digest
 from .render import body_text
 from .store import Store
 from .diagnostics import measure
-from .transport import Observation, RateLimited, Ref, Rejected, Unavailable, UnknownOutcome
+from .transport import (Observation, RateLimited, Ref, Rejected, SequenceConflict,
+                        StreamSessionExpired, Unavailable, UnknownOutcome)
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +90,8 @@ class FeishuTransport:
         self.clock, self.timeout, self.send_interval = clock, timeout, send_interval
         self._send_lock = asyncio.Lock()
         self._next_send = 0.0
+        self._card_rate_hits: dict[str, int] = {}
+        self._card_rate_backoff = (1.0, 3.0, 6.0)
 
     def _route(self, route: Route):
         if (route.tenant, route.bot, route.profile) != self.binding:
@@ -119,6 +122,19 @@ class FeishuTransport:
         # Numeric diagnostics only: never log content, URLs, IDs or credentials.
         logger.info("Feishu %s status=%s code=%s elapsed_ms=%d", method, response.status,
                     code, int((time.monotonic() - started) * 1000))
+        if code == 200937:
+            # Card-level frequency limit ("card updated too frequently"):
+            # back off progressively per card (1s/3s/6s) instead of tripping
+            # app-wide 429 cooldowns.
+            cid = path.split("/cards/")[1].split("/")[0] if "/cards/" in path else path
+            hits = self._card_rate_hits.get(cid, 0)
+            delay = self._card_rate_backoff[min(hits, len(self._card_rate_backoff) - 1)]
+            self._card_rate_hits[cid] = min(hits + 1, len(self._card_rate_backoff))
+            raise RateLimited(delay, scope="card")
+        if code == 300317:
+            raise SequenceConflict("CardKit sequence conflict (300317)")
+        if code == 200850:
+            raise StreamSessionExpired("CardKit streaming session expired (200850)")
         if response.status == 429 or code in {230020, 200810, 99991400}:
             value = next((v for k, v in (response.headers or {}).items() if k.lower() == "retry-after"), "1")
             try:
@@ -269,27 +285,55 @@ class FeishuTransport:
         mid = await self._send(route, "interactive", {"type": "card", "data": {"card_id": card_id}}, request_key + ":message")
         return Ref(card_id, mid)
 
-    async def _card_write(self, route, ref, sequence, suffix, method, payload):
+    async def _card_write(self, route, ref, sequence, suffix, method, payload, *, max_seq_heal=3):
         if not 0 < sequence < 2**31:
             raise ValueError("CardKit sequence outside int32 range")
-        key = f"{digest(json.dumps(asdict(route), sort_keys=True))}:{ref.card_id}:{sequence}:{suffix}"
-        payload = dict(payload, sequence=sequence, uuid=self._uuid(key))
-        path = f"/open-apis/cardkit/v1/cards/{quote(ref.card_id, safe='')}{suffix}"
-        await self._operation(route, key, method, path, payload)
+        current_seq = sequence
+        for attempt in range(max_seq_heal + 1):
+            key = f"{digest(json.dumps(asdict(route), sort_keys=True))}:{ref.card_id}:{current_seq}:{suffix}"
+            body = dict(payload, sequence=current_seq, uuid=self._uuid(key))
+            path = f"/open-apis/cardkit/v1/cards/{quote(ref.card_id, safe='')}{suffix}"
+            try:
+                await self._operation(route, key, method, path, body)
+                self._card_rate_hits.pop(ref.card_id, None)
+                return current_seq
+            except SequenceConflict:
+                if attempt >= max_seq_heal:
+                    raise
+                current_seq += 1
+        return current_seq
 
     async def update(self, route, ref, card, sequence):
-        await self._card_write(route, ref, sequence, "", "PUT", {"card": {"type": "card_json", "data": json.dumps(card, ensure_ascii=False)}})
+        return await self._card_write(route, ref, sequence, "", "PUT", {"card": {"type": "card_json", "data": json.dumps(card, ensure_ascii=False)}})
 
     async def update_body(self, route, ref, text, sequence):
-        await self._card_write(route, ref, sequence, "/elements/answer/content", "PUT", {"content": text})
+        return await self._card_write(route, ref, sequence, "/elements/answer/content", "PUT", {"content": text})
 
     async def update_metrics(self, route, ref, changes, sequence):
-        await self._card_write(route, ref, sequence, "/elements/metrics", "PATCH",
-                               {"partial_element": json.dumps(changes, ensure_ascii=False)})
+        return await self._card_write(route, ref, sequence, "/elements/metrics", "PATCH",
+                                      {"partial_element": json.dumps(changes, ensure_ascii=False)})
 
-    async def close(self, route, ref, sequence):
-        await self._card_write(route, ref, sequence, "/settings", "PATCH", {"settings": json.dumps({"config": {"streaming_mode": False}})})
+    async def reopen_streaming(self, route, ref, card, sequence):
+        """Proactively renew or self-heal the 600s CardKit streaming window via full card PUT."""
+        renewed = json.loads(json.dumps(card, ensure_ascii=False))
+        renewed.setdefault("config", {})["streaming_mode"] = True
+        return await self._card_write(route, ref, sequence, "", "PUT",
+                                      {"card": {"type": "card_json", "data": json.dumps(renewed, ensure_ascii=False)}})
+
+    async def close(self, route, ref, sequence, *, card=None):
+        try:
+            seq = await self._card_write(route, ref, sequence, "/settings", "PATCH",
+                                         {"settings": json.dumps({"config": {"streaming_mode": False}})})
+        except Unavailable:
+            if card is None:
+                raise
+            # Some Lark clusters return HTTP 404 on /settings; seal via full card PUT instead.
+            closed_card = json.loads(json.dumps(card, ensure_ascii=False))
+            closed_card.setdefault("config", {})["streaming_mode"] = False
+            seq = await self._card_write(route, ref, sequence + 1, "", "PUT",
+                                         {"card": {"type": "card_json", "data": json.dumps(closed_card, ensure_ascii=False)}})
         self.store.save_operation("sealed:" + ref.card_id, {"route": asdict(route), "message_id": ref.message_id})
+        return seq
 
     async def _message(self, route, message_id):
         self._route(route)

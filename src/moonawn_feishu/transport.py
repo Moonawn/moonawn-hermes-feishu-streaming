@@ -20,8 +20,17 @@ class Unavailable(Exception):
 
 
 class RateLimited(Rejected):
-    def __init__(self, retry_after: float):
+    def __init__(self, retry_after: float, *, scope: str = "app"):
         self.retry_after = max(0.25, retry_after) if isfinite(retry_after) else 1.0
+        self.scope = scope
+
+
+class SequenceConflict(Rejected):
+    """CardKit 300317: sequence behind/replayed; skip-ahead permitted."""
+
+
+class StreamSessionExpired(Rejected):
+    """CardKit 200850: streaming session hit ~600s limit; reopen required."""
 
 
 @dataclass(frozen=True)

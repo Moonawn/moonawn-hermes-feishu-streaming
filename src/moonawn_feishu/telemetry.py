@@ -86,6 +86,56 @@ class DurationHistory:
                 "high": math.ceil(high - elapsed), **facts}
 
 
+def _format_plan_gauge(gauge) -> str:
+    """Compact sanitized quota summary from Hermes v1.0.6 plan_gauge, if present."""
+    if not isinstance(gauge, dict):
+        return ""
+    parts = []
+    for key, label in (("five_hour", "5h"), ("session", "5h"), ("weekly", "周"), ("seven_day", "周")):
+        bucket = gauge.get(key)
+        if not isinstance(bucket, dict):
+            continue
+        pct = bucket.get("used_percent")
+        if pct is None:
+            pct = bucket.get("utilization")
+            if isinstance(pct, (int, float)) and 0 <= pct <= 1:
+                pct = pct * 100
+        if isinstance(pct, (int, float)) and math.isfinite(pct) and 0 <= pct <= 100:
+            item = f"{label} {pct:.0f}%"
+            if item not in parts:
+                parts.append(item)
+    return " · ".join(parts[:2])
+
+
+def _native_v106_usage_extras(agent) -> dict:
+    """Read optional Hermes v1.0.6 usage_stats(agent) fields without guessing or network I/O."""
+    if agent is None:
+        return {}
+    native = None
+    try:
+        from gateway.session_usage import usage_stats
+        native = usage_stats(agent)
+    except Exception:
+        native = None
+    extras = {}
+    fallback = None
+    if isinstance(native, dict):
+        fallback = safe_model_name(native.get("fallback_model"))
+    elif getattr(agent, "_fallback_activated", False) is True:
+        fallback = safe_model_name(getattr(agent, "model", None))
+    if fallback:
+        extras["fallback_model"] = fallback
+    warm_until = native.get("prompt_cache_warm_until") if isinstance(native, dict) else None
+    if isinstance(warm_until, (int, float)) and math.isfinite(warm_until):
+        remaining = int(warm_until - time.time())
+        if remaining > 0:
+            extras["cache_warm_s"] = remaining
+    gauge = _format_plan_gauge(native.get("plan_gauge") if isinstance(native, dict) else None)
+    if gauge:
+        extras["plan_gauge"] = gauge
+    return extras
+
+
 class TurnTelemetry:
     def __init__(self, history=None, run="", clock=time.monotonic):
         self.clock, self.history, self.run = clock, history, run
@@ -234,8 +284,10 @@ class TurnTelemetry:
             if self.first_body is not None:
                 timing = {"first_body_s": round(max(0, self.first_body - self.started), 2),
                           "output_span_s": round(max(0, now - self.first_body), 2)}
+            extras = _native_v106_usage_extras(self.agent)
             return {"elapsed": int(elapsed), "elapsed_s": round(elapsed, 2), "iteration": self.iteration,
                     **timing, **({"session_tag": self.session_tag} if self.session_tag else {}),
+                    **extras,
                     "model": self.display_model, "output_rate": rate, "rate_basis": "turn_elapsed",
                     "api_calls": counts.get("api_calls") if getattr(self.agent, "session_api_calls", None) is not None else None, "usage": usage,
                     "tools_started": len(self.tool_ids), "tools_done": len(self.completed),

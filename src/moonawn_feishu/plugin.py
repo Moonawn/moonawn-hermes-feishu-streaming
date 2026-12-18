@@ -20,6 +20,7 @@ import time
 
 from .engine import Engine
 from .feishu_transport import FeishuTransport, LarkSDKWire
+from .identity_profile import resolve_profile_identity, resolve_profile_name
 from .model import Conflict, Route, digest
 from .runtime import CapacityExceeded, Mailbox, Runtime, Scope
 from .store import Store
@@ -742,6 +743,22 @@ def adapter_class(native):
                           str(getattr(source, "thread_id", None) or ""), str(anchor or ""))
             controls = getattr(self, "_moonawn_controls", None)
             header = controls.display_snapshot(source) if controls else None
+            identity = getattr(self, "_moonawn_identity", None) or {}
+            if identity.get("identity_label") or identity.get("default_style"):
+                merged = dict(header or {})
+                if identity.get("identity_label") and not merged.get("identity_label"):
+                    merged["identity_label"] = identity["identity_label"]
+                if identity.get("profile_name") and not merged.get("profile_name"):
+                    merged["profile_name"] = identity["profile_name"]
+                if identity.get("default_style") and not merged.get("style"):
+                    style = identity["default_style"]
+                    from .headers import SCENES
+                    if style in SCENES:
+                        merged["style"] = "starflow"
+                        merged["edition"] = style
+                    else:
+                        merged["style"] = style
+                header = merged
             return Scope(route, str(session_key), str(inbound_id), header)
 
         async def _send_uploaded_key(self, *, chat_id, reply_to, metadata, caption,
@@ -767,6 +784,10 @@ def adapter_class(native):
                 from hermes_constants import get_hermes_home
                 self._moonawn_home = Path(get_hermes_home()).resolve()
                 self._moonawn_profile = digest(str(self._moonawn_home))[:24]
+                self._moonawn_profile_name = resolve_profile_name(
+                    self._moonawn_home, getattr(self, "_owner_profile", None))
+                self._moonawn_identity = resolve_profile_identity(
+                    self._moonawn_profile_name, home_path=self._moonawn_home)
                 store = None
                 try:
                     store = Store(self._moonawn_home / "moonawn-feishu" / "delivery.db")
@@ -989,10 +1010,72 @@ def adapter_class(native):
     return MoonawnFeishuAdapter
 
 
+def _shared_multiplex_state(turn_mixin):
+    state = getattr(turn_mixin, "_moonawn_multiplex_state", None)
+    if not isinstance(state, dict):
+        state = {"refs": 0, "adapter_cls": None, "register_feishu": None, "undo": None}
+        setattr(turn_mixin, "_moonawn_multiplex_state", state)
+    return state
+
+
 def register(ctx):
-    if any("hermes_lark_streaming" in name or "hermes_feishu_streaming_card" in name for name in sys.modules):
+    if any(
+        not name.startswith("__editable__")
+        and ("hermes_lark_streaming" in name or "hermes_feishu_streaming_card" in name)
+        for name in sys.modules
+    ):
         raise RuntimeError("another Feishu streaming plugin is loaded; only one delivery owner is supported")
     from gateway.platform_registry import platform_registry
+    from gateway.run_turn import GatewayTurnMixin
+    existing = platform_registry.get("feishu")
+    shared = _shared_multiplex_state(GatewayTurnMixin)
+
+    def _make_unload():
+        def _unload():
+            shared["refs"] = max(0, shared["refs"] - 1)
+            if shared["refs"] == 0 and shared["undo"] is not None:
+                undo_all = shared["undo"]
+                shared["undo"] = None
+                shared["adapter_cls"] = None
+                shared["register_feishu"] = None
+                undo_all()
+        return _unload
+
+    if shared["refs"] > 0 and shared["adapter_cls"] is not None:
+        # Hermes 1.0.6 Multiplex may load this plugin once per profile inside
+        # the same gateway process (even under separate profile module names).
+        # Reuse the canonical MoonawnFeishuAdapter class and process-level hooks
+        # so ContextVars stay unified, while still registering "feishu" into
+        # this profile's scoped platform_registry when absent.
+        if existing is not None and not getattr(getattr(existing, "adapter_factory", None), "_moonawn_managed", False):
+            raise RuntimeError("Feishu platform already registered; only one delivery owner is supported")
+        if existing is None and shared["register_feishu"] is not None:
+            canonical_cls = shared["adapter_cls"]
+
+            class _SharedRegistration:
+                registered = False
+
+                def __getattr__(self, key):
+                    return getattr(ctx, key)
+
+                def register_platform(self, **kwargs):
+                    if self.registered:
+                        raise RuntimeError("duplicate platform registration")
+                    self.registered = True
+                    kwargs["adapter_factory"] = canonical_cls
+                    return ctx.register_platform(**kwargs)
+
+            shared_reg = _SharedRegistration()
+            shared["register_feishu"](shared_reg)
+            if not shared_reg.registered:
+                raise RuntimeError("Feishu adapter registration was skipped")
+        shared["refs"] += 1
+        ctx.on_unload(_make_unload())
+        return
+    if existing is not None and getattr(getattr(existing, "adapter_factory", None), "_moonawn_managed", False):
+        shared["refs"] += 1
+        ctx.on_unload(_make_unload())
+        return
     official_dependency = False
     try:
         from plugins.platforms.feishu import adapter as feishu
@@ -1002,12 +1085,14 @@ def register(ctx):
             raise
         # Hermes 1.0 ships the adapter separately. Load its official package
         # as a dependency, never a second independently enabled platform.
-        if platform_registry.get("feishu") is not None:
+        if existing is not None:
             raise RuntimeError("Feishu platform already registered; only one delivery owner is supported")
+        vendor_root = Path(__file__).resolve().parents[1]
+        if (vendor_root / "starflow_official" / "__init__.py").is_file() and str(vendor_root) not in sys.path:
+            sys.path.insert(0, str(vendor_root))
         from starflow_official import adapter as feishu, register as register_feishu
         official_dependency = True
     from gateway import stream_consumer
-    from gateway.run_turn import GatewayTurnMixin
     from gateway.run_notifications import GatewayNotificationsMixin
     check_signature(feishu.FeishuAdapter._process_message_background, {"event", "session_key"})
     check_signature(feishu.FeishuAdapter._handle_message_with_guards, {"event"})
@@ -1026,6 +1111,7 @@ def register(ctx):
                     {"chat_id", "reply_to", "metadata", "caption", "key_msg_type", "key_payload", "media_tag"})
     replacement = adapter_class(feishu.FeishuAdapter)
     replacement._moonawn_official_dependency = official_dependency
+    replacement._moonawn_managed = True
     # Hermes 0.23.5 and the separate Feishu package share the native card ACL.
     # Bind it only to our subclass, leaving the official platform untouched.
     if not hasattr(feishu.FeishuAdapter, "_is_interactive_operator_authorized"):
@@ -1065,11 +1151,15 @@ def register(ctx):
         register_feishu(registration)
         if not registration.registered:
             raise RuntimeError("Feishu adapter registration was skipped")
-        def unload():
+        def _teardown():
             undo_features()
             undo_progress()
             undo()
-        ctx.on_unload(unload)
+        shared["refs"] = 1
+        shared["adapter_cls"] = replacement
+        shared["register_feishu"] = register_feishu
+        shared["undo"] = _teardown
+        ctx.on_unload(_make_unload())
     except Exception:
         if undo_features:
             undo_features()
