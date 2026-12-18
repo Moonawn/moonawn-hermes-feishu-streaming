@@ -93,14 +93,38 @@ def resolve_profile_identity(
     )
     default_style = _valid_style(raw_style)
 
+    raw_locale = (
+        source_env.get(f"MOONAWN_FEISHU_LOCALE_{re.sub(r'[^A-Za-z0-9]+', '_', profile_name).upper()}")
+        or source_env.get("MOONAWN_FEISHU_LOCALE")
+        or file_cfg.get("locale")
+        or ""
+    )
+    locale = str(raw_locale).strip().lower()
+    if locale not in {"en", "zh"}:
+        locale = ""
+
+    raw_transient = file_cfg.get("transient_banner")
+    env_transient = source_env.get("MOONAWN_FEISHU_TRANSIENT_BANNER")
+    if isinstance(env_transient, str) and env_transient.strip().lower() in {"1", "true", "yes", "on"}:
+        transient_banner = True
+    elif isinstance(env_transient, str) and env_transient.strip().lower() in {"0", "false", "no", "off"}:
+        transient_banner = False
+    else:
+        transient_banner = bool(raw_transient)
+
     if profile_name != "default":
         if not label:
             label = sanitize_identity_label(profile_name)
         if not default_style:
             default_style = "dust"
 
-    return {
+    result = {
         "profile_name": profile_name,
         "identity_label": label,
         "default_style": default_style,
     }
+    if locale:
+        result["locale"] = locale
+    if transient_banner:
+        result["transient_banner"] = True
+    return result

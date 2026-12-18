@@ -45,15 +45,15 @@ def safe_detail(value, limit=240):
 def _delegate_preview(args):
     """Public child-profile/role label only; never expose delegated prompt text."""
     if not isinstance(args, dict):
-        return "↳ 委派子体"
+        return "↳ Delegate"
     parts = []
     target = safe_detail(args.get("profile") or args.get("target_profile") or args.get("route") or "", 32)
     role = safe_detail(args.get("role") or args.get("agent_type") or args.get("type_name") or "", 32)
     if target:
-        parts.append(f"子体 {target}")
+        parts.append(target)
     if role and role != target:
         parts.append(role)
-    return "↳ 委派 " + " · ".join(parts) if parts else "↳ 委派子体"
+    return "↳ Delegate " + " · ".join(parts) if parts else "↳ Delegate"
 
 
 def native_preview(tool_name, args):

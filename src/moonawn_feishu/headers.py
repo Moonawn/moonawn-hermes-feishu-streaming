@@ -51,12 +51,27 @@ def column(elements, weight=0):
             "vertical_align": "center", "elements": elements}
 
 
-def scene_header(title, art_key, scene, *, identity_label=""):
+def compact_identity_header(title, *, identity_label="", status_text="", status_color="grey"):
+    """Minimal 1-line identity bar used once thinking/streaming ends (no persistent banner image)."""
+    brand = identity_label or "Starflow"
+    content = f"<font color='grey'>✦</font>  **{brand}**"
+    if title and title != brand and title not in {"心流", "Starflow"}:
+        content += f"  <font color='grey'>· {title}</font>"
+    columns = [column([{"tag": "markdown", "text_size": "notation", "content": content}], 1)]
+    if status_text:
+        columns.append(column([{"tag": "markdown", "text_size": "notation",
+                                "content": f"<font color='{status_color}'>{status_text}</font>"}], 0))
+    return {"tag": "column_set", "element_id": "status", "flex_mode": "none",
+            "horizontal_spacing": "8px", "padding": "0px", "columns": columns}
+
+
+def scene_header(title, art_key, scene, *, identity_label="", locale=""):
     """Native label, variable width art. Never bake the topic or any text into the GIF."""
     native = not scene.background
-    brand = identity_label or "心流"
+    default_brand = "Starflow" if locale == "en" else "心流"
+    brand = identity_label or default_brand
     mark = f"**{brand}**" if native else f"<font color='cus-1'>\u2002**{brand}**</font>"
-    if title and title != brand and title != "心流":
+    if title and title != brand and title not in {"心流", "Starflow"}:
         mark += f"  <font color='{'grey' if native else 'cus-2'}'>{title}</font>"
     label = {"tag": "markdown", "text_size": "normal_v2", "content": mark}
     columns = [column([label], 0 if art_key else 1)]

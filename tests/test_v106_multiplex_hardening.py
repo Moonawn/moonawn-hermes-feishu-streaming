@@ -103,14 +103,78 @@ class IdentityAndDelegationTests(unittest.TestCase):
     def test_delegate_task_preview_hides_private_prompt(self):
         preview = native_preview("delegate_task", {
             "profile": "work",
-            "role": "公司助理",
+            "role": "Work Assistant",
             "prompt": "PRIVATE_SECRET_DO_NOT_LEAK sk-abc123456789",
         })
-        self.assertIn("子体 work", preview)
-        self.assertIn("公司助理", preview)
+        self.assertIn("Delegate work", preview)
+        self.assertIn("Work Assistant", preview)
         self.assertNotIn("PRIVATE_SECRET", preview)
         self.assertNotIn("sk-abc", preview)
         self.assertEqual(native_action("delegate_task"), "委派子体")
+
+    def test_transient_banner_stops_and_collapses_image_on_terminal(self):
+        route = Route("app_1", "app_1", "prof_1", "oc_1")
+        phase = Phase(Identity(route, "turn-banner"))
+        phase.header = {
+            "style": "starflow", "edition": "veil",
+            "identity_label": "月芒", "locale": "en", "transient_banner": True,
+            "png": "img_still", "gif": "img_wait", "tool": "img_tool", "write": "img_write",
+        }
+        phase.body = ""
+        # While thinking/running: banner image is present.
+        live_card = render(phase)
+        self.assertIn("img_wait", json.dumps(live_card, ensure_ascii=False))
+        # Once terminal: banner image is removed and replaced with minimal 1-line identity bar.
+        phase.terminal = "final"
+        phase.body = "All good."
+        done_card = render(phase)
+        header_json = json.dumps(done_card["body"]["elements"][0], ensure_ascii=False)
+        self.assertNotIn('"tag": "img"', header_json)
+        self.assertNotIn("img_still", header_json)
+        self.assertIn("**月芒**", header_json)
+
+    def test_english_visual_kpi_dashboard_replaces_chinese_chrome(self):
+        route = Route("app_1", "app_1", "prof_1", "oc_1")
+        phase = Phase(Identity(route, "turn-en"))
+        phase.header = {"style": "starflow", "edition": "veil", "identity_label": "月芒", "locale": "en", "transient_banner": True}
+        phase.terminal = "final"
+        phase.body = "Done."
+        phase.tools = {"t1": {"label": "execute_code", "state": "done", "iteration": 1, "elapsed": 2.4}}
+        phase.metrics = {
+            "elapsed": 12, "elapsed_s": 12.3, "iteration": 2, "session_tag": "1130F5",
+            "model": "gpt-6.3-astra", "output_rate": 18.5, "rate_basis": "turn_elapsed",
+            "api_calls": 2, "tools_started": 1, "tools_done": 1, "cache_warm_s": 1750,
+            "request_context": {"input": 155402, "limit": 272000}, "reasoning_effort": "high",
+            "usage": {"input": 896471, "output": 1153, "cache_read": 873022, "cache_write": 0, "reasoning": 11},
+            "timeline": [{"iteration": 1, "model_elapsed": 4.2, "model_active": False, "tools_started": 1, "tools_done": 1, "ended": True}],
+        }
+        card = render(phase)
+        text = json.dumps(card, ensure_ascii=False)
+        self.assertIn("Done", text)
+        self.assertIn("Loop", text)
+        self.assertIn("Context", text)
+        self.assertIn("Cache", text)
+        self.assertIn("Tokens", text)
+        self.assertIn("█", text)
+        self.assertIn("warm 29m10s", text)
+        self.assertNotIn("用量", text)
+        self.assertNotIn("缓存热态", text)
+        self.assertNotIn("最近输入", text)
+
+    def test_projection_matches_reasoning_fence_and_emoji_lead_before_list(self):
+        from moonawn_feishu.render import feishu_markdown_projection
+        source = (
+            "💭 **推理：**\n```\n**Checking PATCH vs PUT**\n```\n\n"
+            "后台看，流式已经恢复了。✅\n\n"
+            "- 模型正在正常流式输出。\n"
+            "- 飞书卡片连续更新成功。\n\n"
+            "下一段提问。"
+        )
+        projected = feishu_markdown_projection(source)
+        self.assertIn("💭 **推理：**```", projected)
+        self.assertIn("后台看，流式已经恢复了。✅\n- 模型正在正常流式输出。", projected)
+        # Ordinary paragraph-to-paragraph spacing must remain untouched.
+        self.assertIn("飞书卡片连续更新成功。\n下一段提问。", projected)
 
 
 class V106TelemetryTests(unittest.TestCase):

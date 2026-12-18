@@ -340,8 +340,9 @@ def starflow_model(metrics):
     return model if len(model) <= 22 else model[:12] + "…" + model[-8:]
 
 
-def starflow_line(metrics, *, minimal=False, reported_only=False, show_rate=True):
+def starflow_line(metrics, *, minimal=False, reported_only=False, show_rate=True, locale=""):
     """One soft-wrapping line. Keep each quantity and unit together on narrow clients."""
+    en = locale == "en"
     seconds = metrics.get("elapsed_s", metrics.get("elapsed"))
     elapsed = "—"
     if seconds is not None:
@@ -355,16 +356,18 @@ def starflow_line(metrics, *, minimal=False, reported_only=False, show_rate=True
         total = usage["input"] + usage["output"]
         token = (f"{total / 1_000_000:.1f}M" if total >= 999_950 else
                  f"{total / 1000:.1f}K" if total >= 10_000 else f"{total:,}")
-    fields = [elapsed, token + " Token"]
+    tok_unit = " tok" if en else " Token"
+    fields = [elapsed, token + tok_unit]
     if not minimal:
         hit = cache_hit(usage)
         hit = hit.replace(".00%", "%") if hit else "—"
-        fields.insert(1, starflow_model(metrics))
-        fields.extend([f"命中 {hit}", output_speed(metrics) or "— tok/s"])
+        if not en:
+            fields.insert(1, starflow_model(metrics))
+        fields.extend([f"{hit} cache" if en else f"命中 {hit}", output_speed(metrics) or "— tok/s"])
     if reported_only:
         if not minimal:
             rate = output_speed(metrics) if show_rate else None
-            fields[-1] = f"均速 {rate}" if rate else ""
+            fields[-1] = (rate if en else f"均速 {rate}") if rate else ""
         fields = [field for field in fields if field and "—" not in field]
     return " · ".join(field.replace(" ", "\u00a0") for field in fields)
 

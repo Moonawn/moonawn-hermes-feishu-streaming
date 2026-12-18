@@ -479,7 +479,11 @@ class Engine:
         # Retire a partial preview before the complete lossless text is sent.
         # Never leave an earlier card falsely claiming to be the full answer.
         if p.card_id and not p.preview_retired:
-            notice = "完整答复改用分段文本发送。" if p.terminal == "final" else "已生成的部分改用文本发送。"
+            en = p.header.get("locale") == "en"
+            if en:
+                notice = "Full reply sent as text." if p.terminal == "final" else "Partial reply sent as text."
+            else:
+                notice = "完整答复改用分段文本发送。" if p.terminal == "final" else "已生成的部分改用文本发送。"
             preview = replace(p, body=notice)
             p.sequence += 1
             self.store.save(p)

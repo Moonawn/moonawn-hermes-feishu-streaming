@@ -6,7 +6,7 @@ from html import escape
 from copy import deepcopy
 import re
 import math
-from .headers import SCENES, THEMES, colors, scene_header, starflow_art, themed_header
+from .headers import SCENES, THEMES, colors, compact_identity_header, scene_header, starflow_art, themed_header
 from .tool_display import redact_paths
 from .model import Phase, digest
 from .telemetry import (TIMELINE_LIMIT, cache_hit, metric_lines, output_speed, remaining_time_detail,
@@ -464,12 +464,181 @@ def usage_panel(metrics, *, minimal=False, flow=False, layered=False, scene=Fals
     return {**md("\n".join(lines)), "element_id": "usage_summary"}
 
 
+def _meter(ratio: float, width: int = 8) -> str:
+    clamped = max(0.0, min(1.0, ratio))
+    filled = round(clamped * width)
+    return "█" * filled + "░" * (width - filled)
+
+
+def _short_tok(value: int) -> str:
+    if value >= 999_950:
+        return f"{value / 1_000_000:.1f}M"
+    if value >= 1_000:
+        return f"{value / 1000:.1f}K"
+    return str(value)
+
+
+def _en_tool_rows(tools, terminal, *, show_round=False, summary_in_header=False):
+    rows, groups = [], []
+    for tool in tools:
+        state = tool["state"]
+        key = (tool.get("iteration", 0) if show_round else 0, safe_tool_label(tool["label"]),
+               tool.get("preview", ""), tool.get("outcome", ""), state)
+        if state == "done" and groups and groups[-1][0] == key:
+            groups[-1][1].append(tool)
+        else:
+            groups.append((key, [tool]))
+    for (iteration, label, preview, outcome, state), calls in groups:
+        status = {"done": "✓", "failed": "Failed", "running": "Pending" if terminal else "Running"}[state]
+        times = [call["elapsed"] for call in calls if "elapsed" in call]
+        timing = ""
+        if len(calls) == 1 and times:
+            timing = " · " + short_elapsed(times[0])
+        elif times:
+            timing = " · " + short_elapsed(sum(times))
+        count = f" ×{len(calls)}" if len(calls) > 1 else ""
+        parts = []
+        if preview:
+            parts.append(literal(preview))
+        if outcome and outcome != preview:
+            parts.append(literal(outcome))
+        detail = " · ".join(parts)
+        lead = f"**{literal(label)}{count}** · {status}{literal(timing)}"
+        if iteration:
+            lead = f"#{iteration:02d} · {lead}"
+        if state == "failed":
+            lead = f"<font color='red'>{lead}</font>"
+        if summary_in_header and len(groups) == 1 and len(calls) == 1:
+            if detail:
+                rows.append(md(f"<font color='grey'>↳ {detail}</font>"))
+            continue
+        rows.append(md(lead + (f"\n<font color='grey'>{detail}</font>" if detail else "")))
+    return rows
+
+
+def _en_activity_rows(phase, metrics):
+    """Intuitive, scannable English telemetry dashboard + compact execution timeline."""
+    rows = []
+    meta = []
+    model = safe_model_name(metrics.get("model"))
+    if model:
+        meta.append(model)
+    tag = metrics.get("session_tag")
+    if isinstance(tag, str) and re.fullmatch(r"[A-F0-9]{6}", tag):
+        meta.append("#" + tag)
+    if metrics.get("api_calls") is not None:
+        meta.append(f"{metrics['api_calls']} API")
+    if metrics.get("tools_started"):
+        meta.append(f"{metrics.get('tools_done', 0)}/{metrics['tools_started']} tools")
+    fb = safe_model_name(metrics.get("fallback_model"))
+    if fb:
+        meta.append(f"fallback: {fb}")
+    if meta:
+        rows.append(md("<font color='grey'>" + literal("  ·  ".join(meta)) + "</font>"))
+
+    kpi_lines = []
+    context = metrics.get("request_context")
+    if isinstance(context, dict) and isinstance(context.get("input"), int) and isinstance(context.get("limit"), int) and context["limit"] > 0:
+        used, limit = context["input"], context["limit"]
+        ratio = used / limit
+        bar = _meter(ratio)
+        parts = [f"`{bar}` {ratio:.0%}", f"{_short_tok(used)} / {_short_tok(limit)}"]
+        if metrics.get("reasoning_effort"):
+            parts.append(f"effort: {metrics['reasoning_effort']}")
+        kpi_lines.append("**Context**　" + " · ".join(parts))
+
+    usage = metrics.get("usage")
+    if isinstance(usage, dict):
+        counts = {k: v for k, v in usage.items() if type(v) is int and v >= 0}
+        if {"input", "cache_read"} <= counts.keys() and counts["input"] > 0:
+            ratio = counts["cache_read"] / counts["input"]
+            bar = _meter(ratio)
+            cache_parts = [f"`{bar}` {ratio:.1%}", f"{_short_tok(counts['cache_read'])} read"]
+            if "cache_write" in counts:
+                miss = counts["input"] - counts["cache_read"] - counts["cache_write"]
+                if miss >= 0:
+                    cache_parts.append(f"{_short_tok(miss)} miss")
+            if isinstance(metrics.get("cache_warm_s"), int) and metrics["cache_warm_s"] > 0:
+                ws = metrics["cache_warm_s"]
+                wlabel = f"{ws // 60}m{ws % 60:02d}s" if ws >= 60 else f"{ws}s"
+                cache_parts.append(f"warm {wlabel}")
+            kpi_lines.append("**Cache**　　" + " · ".join(cache_parts))
+        if {"input", "output"} <= counts.keys():
+            tot = counts["input"] + counts["output"]
+            tok_parts = [f"{_short_tok(tot)} total", f"{_short_tok(counts['input'])} in", f"{_short_tok(counts['output'])} out"]
+            if counts.get("reasoning", 0) > 0:
+                tok_parts.append(f"{counts['reasoning']:,} think")
+            if phase.body and (rate := output_speed(metrics)):
+                tok_parts.append(rate)
+            kpi_lines.append("**Tokens**　 " + " · ".join(tok_parts))
+
+    if isinstance(metrics.get("plan_gauge"), str) and metrics["plan_gauge"].strip():
+        gauge = metrics["plan_gauge"].strip().replace("周 ", "7d ")
+        kpi_lines.append("**Quota**　　" + literal(gauge[:40]))
+
+    if kpi_lines:
+        rows.append({**md("\n".join(kpi_lines)), "element_id": "usage_summary"})
+
+    step_rows = []
+    groups = {}
+    retained = [tool for key, tool in phase.tools.items() if key != "approval"][-ACTIVITY_VISIBLE_TOOLS:]
+    for tool in retained:
+        groups.setdefault(tool.get("iteration", 0), []).append(tool)
+    observations = {s["iteration"]: s for s in metrics.get("timeline", [])[-TIMELINE_LIMIT:]}
+    current = metrics.get("iteration", 0)
+    iterations = sorted(set(groups) | set(observations) | ({current} if current else set()))[-TIMELINE_LIMIT:]
+    if current > len(iterations):
+        step_rows.append(md(f"<font color='grey'>Showing last {len(iterations)} of {current} loops</font>"))
+    status_en, _, _ = stage_display(phase, locale="en")
+    for iteration in iterations:
+        tools = groups.get(iteration, [])
+        step = observations.get(iteration)
+        number = f"{iteration:02d}" if iteration else "—"
+        model_t = f"Think {literal(short_elapsed(step.get('model_elapsed')))}" if (step and step.get("model_elapsed") is not None) else "Think"
+        total = max(len(tools), step.get("tools_started", 0) if step else 0)
+        details = _en_tool_rows(tools, phase.terminal, summary_in_header=total == 1)
+        if total == 1 and len(tools) == 1:
+            tool = tools[0]
+            state_lbl = {"done": "✓", "failed": "Failed", "running": "Pending" if phase.terminal else "Running"}[tool["state"]]
+            label = literal(safe_tool_label(tool["label"]))
+            if "elapsed" in tool:
+                label += " " + literal(short_elapsed(tool["elapsed"]))
+            scolor = {"done": "green", "failed": "red", "running": "grey"}[tool["state"]]
+            end = f"**{label}** · <font color='{scolor}'>{state_lbl}</font>"
+        elif total:
+            done = max(sum(t["state"] != "running" for t in tools), step.get("tools_done", 0) if step else 0)
+            failed = sum(t["state"] == "failed" for t in tools)
+            end = f"{done}/{total} tools" + (f" · <font color='red'>{failed} failed</font>" if failed else "")
+        else:
+            if iteration == current and phase.terminal == "final" and phase.mode == "card":
+                end = "Answer"
+            elif iteration == current and phase.terminal:
+                end = status_en
+            elif step and step.get("model_active"):
+                end = "Generating"
+            elif step and step.get("ended"):
+                end = "Done"
+            else:
+                end = "Waiting"
+        title = f"<font color='grey'>{number}  {model_t}  →  </font>{end}"
+        expanded = any(t["state"] in {"failed", "running"} for t in tools)
+        step_rows.append(disclosure(title, details, element_id=f"loop_{iteration}", expanded=expanded, indent=False) if details else md(title))
+
+    if step_rows:
+        if rows:
+            rows.append({"tag": "hr"})
+        rows.extend(step_rows)
+    return rows or [md("<font color='grey'>Waiting for first turn…</font>")]
+
+
 def activity_rows(phase, metrics):
     """Only five recent native rounds and twelve retained tool details enter JSON.
 
     Collapsing alone is not a size limit: old rounds never enter the client DOM.
     Model intervals are callback boundaries, not private reasoning transcripts.
     """
+    if phase.header.get("locale") == "en":
+        return _en_activity_rows(phase, metrics)
     flow = phase.header.get("style") == "starflow" and phase.header_layout >= 4
     groups = {}
     retained = [tool for key, tool in phase.tools.items() if key != "approval"][-ACTIVITY_VISIBLE_TOOLS:]
@@ -582,23 +751,27 @@ def activity_rows(phase, metrics):
     return [*rows, *divider, usage]
 
 
-def stage_display(phase):
+def stage_display(phase, *, locale=""):
     """Resolve the badge and its companion line from the same observed event state."""
+    en = locale == "en"
     if phase.terminal:
         if phase.terminal == "final" and phase.mode == "text":
-            return "分段答复", "neutral", ""
-        label = {"final": "答复完成", "cancel": "已停止", "error": "本次执行未完成"}.get(phase.terminal, "已结束")
+            return ("Text fallback" if en else "分段答复"), "neutral", ""
+        if en:
+            label = {"final": "Done", "cancel": "Stopped", "error": "Failed"}.get(phase.terminal, "Ended")
+        else:
+            label = {"final": "答复完成", "cancel": "已停止", "error": "本次执行未完成"}.get(phase.terminal, "已结束")
         return label, "red" if phase.terminal == "error" else "neutral", ""
     if phase.seal == "closed":
-        return "已结束", "neutral", ""
+        return ("Ended" if en else "已结束"), "neutral", ""
     if phase.clarify_prompt:
-        return "待选择", "orange", ""
+        return ("Choose" if en else "待选择"), "orange", ""
     if (phase.metrics or {}).get("eta", {}).get("state") == "finished":
-        return "正在定稿", "neutral", ""
+        return ("Finalizing" if en else "正在定稿"), "neutral", ""
     if phase.metrics and phase.metrics.get("waiting"):
-        return "待确认", "orange", "等待你的确认"
+        return ("Confirm" if en else "待确认"), "orange", ("Waiting for confirmation" if en else "等待你的确认")
     if phase.status == "waiting":
-        return "待选择", "orange", "等待你的选择"
+        return ("Choose" if en else "待选择"), "orange", ("Waiting for choice" if en else "等待你的选择")
     running = [tool for key, tool in phase.tools.items() if key != "approval" and tool["state"] == "running"]
     if running:
         names = []
@@ -609,41 +782,59 @@ def stage_display(phase):
         visible = [name if len(name) <= 24 else name[:23] + "…" for name in names[:2]]
         if len(names) > len(visible):
             visible.append("…")
+        if en:
+            lead = "Running" if len(running) == 1 else f"Parallel ({len(running)})"
+            return "Running", "blue", f"{lead} · " + ", ".join(visible)
         lead = "执行中"
         if len(running) > 1:
             lead = "并行调用" if phase.tool_count > len(phase.tools) else f"并行 {len(running)} 项"
         return "调用中", "blue", f"{lead} · " + "、".join(visible)
     if phase.body:
-        return "回复中", "turquoise", "等待后续输出"
-    return "待首字", "turquoise", "等待首段回复"
+        return ("Streaming" if en else "回复中"), "turquoise", ("" if en else "等待后续输出")
+    return ("Thinking" if en else "待首字"), "turquoise", ("" if en else "等待首段回复")
 
 
-def scene_summary(phase, metrics, status, tool_running):
+def scene_summary(phase, metrics, status, tool_running, *, locale=""):
     """One native tap target; only the current action competes with the text."""
+    en = locale == "en"
     action = ""
     if tool_running:
         tools = [t["label"] for key, t in phase.tools.items() if key != "approval" and t["state"] == "running"]
-        verbs = {"terminal": "执行命令", "read_file": "读取文件", "write_file": "写入文件",
-                 "web_search": "搜索网页", "web_extract": "阅读网页", "delegate_task": "委派任务",
-                 "execute_code": "运行代码", "search_files": "搜索文件", "image_generate": "生成图片"}
-        action = verbs.get(tools[0], "调用工具") if len(tools) == 1 else "并行调用"
+        if en:
+            action = safe_tool_label(tools[0])[:18] if len(tools) == 1 else f"{len(tools)} tools"
+        else:
+            verbs = {"terminal": "执行命令", "read_file": "读取文件", "write_file": "写入文件",
+                     "web_search": "搜索网页", "web_extract": "阅读网页", "delegate_task": "委派任务",
+                     "execute_code": "运行代码", "search_files": "搜索文件", "image_generate": "生成图片"}
+            action = verbs.get(tools[0], "调用工具") if len(tools) == 1 else "并行调用"
+    elif en:
+        if phase.terminal == "final" and phase.mode == "card":
+            action = "Done"
+        elif status != "Streaming":
+            action = status
     elif status != "回复中" and not (phase.terminal == "final" and phase.mode == "card"):
         action = "等待首段" if status == "待首字" else status
     if phase.identity.phase:
-        action = f"补充 {phase.identity.phase}" + (" · " + action if action else "")
-    loop = "Agentloop" + (f"\u00a0{metrics['iteration']}" if metrics.get("iteration") else "")
+        prefix = f"Part {phase.identity.phase}" if en else f"补充 {phase.identity.phase}"
+        action = prefix + (" · " + action if action else "")
+    loop_word = "Loop" if en else "Agentloop"
+    loop = loop_word + (f"\u00a0{metrics['iteration']}" if metrics.get("iteration") else "")
     fields = []
     if action:
-        color = "red" if phase.terminal == "error" else "orange" if status in {"待选择", "待确认"} else "turquoise"
+        if en and action == "Done":
+            color = "green"
+        else:
+            color = "red" if phase.terminal == "error" else "orange" if status in {"待选择", "待确认", "Choose", "Confirm"} else "turquoise"
         fields.append(f"<font color='{color}'>**{literal(action)}**</font>")
     fields.append("**" + loop + "**")
-    totals = starflow_line(metrics, minimal=True, reported_only=True)
+    totals = starflow_line(metrics, minimal=True, reported_only=True, locale=locale)
     if totals:
         fields.append(literal(totals))
     if not phase.compact_footer:
         hit = cache_hit(metrics.get("usage"))
         if hit:
-            fields.append("命\u2060中\u00a0" + hit.replace(".00%", "%"))
+            hit_str = hit.replace(".00%", "%")
+            fields.append((f"{hit_str}\u00a0cache") if en else ("命\u2060中\u00a0" + hit_str))
         if phase.body and not tool_running and (rate := output_speed(metrics)):
             fields.append(literal(rate.replace(" ", "\u00a0")))
     return fields[0] + ("<font color='grey'>　" + " · ".join(fields[1:]) + "</font>" if len(fields) > 1 else "")
@@ -651,12 +842,15 @@ def scene_summary(phase, metrics, status, tool_running):
 
 def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy_key: str = "") -> dict:
     metrics = dict(phase.metrics or {})
-    status, tag_color, detail = stage_display(phase)
+    locale = phase.header.get("locale", "")
+    en = locale == "en"
+    transient_done = bool(phase.header.get("transient_banner") and phase.terminal)
+    status, tag_color, detail = stage_display(phase, locale=locale)
     waiting = bool(phase.clarify_prompt or phase.status == "waiting" or metrics.get("waiting"))
-    tool_running = status == "调用中"
-    scene_title = scene_summary(phase, metrics, status, tool_running) if phase.scene_flow else ""
+    tool_running = status in {"调用中", "Running"}
+    scene_title = scene_summary(phase, metrics, status, tool_running, locale=locale) if phase.scene_flow else ""
     if phase.identity.phase:
-        status = f"补充答复 {phase.identity.phase} · {status}"
+        status = (f"Part {phase.identity.phase} · {status}" if en else f"补充答复 {phase.identity.phase} · {status}")
 
     style = phase.header.get("style", "galaxy")
     themed = style in THEMES
@@ -710,8 +904,14 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
         if phase.scene_flow:
             topic = phase.header.get("title", "")
             scene = SCENES[phase.header["edition"]]
-            elements[0] = scene_header(literal(topic) if len(topic) <= 5 else "", art, scene,
-                                       identity_label=identity_label)
+            if transient_done:
+                elements[0] = compact_identity_header(
+                    literal(topic) if len(topic) <= 12 else "",
+                    identity_label=identity_label,
+                )
+            else:
+                elements[0] = scene_header(literal(topic) if len(topic) <= 5 else "", art, scene,
+                                           identity_label=identity_label, locale=locale)
             # The host's public interim message is transient, never part of the
             # cumulative answer, the chat summary or the final read-back.
             if not (phase.body or phase.terminal or waiting) and metrics.get("progress"):
@@ -721,9 +921,15 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                     elements.append({**md("<font color='grey'>" + literal(note) + "</font>"),
                                      "element_id": "live_note"})
         else:
-            elements[0] = themed_header(style, literal(phase.header.get("title", "")), art, badge,
-                                        layout=phase.header_layout, session_tag=session_tag,
-                                        identity_label=identity_label)
+            if transient_done:
+                elements[0] = compact_identity_header(
+                    literal(phase.header.get("title", "")),
+                    identity_label=identity_label,
+                )
+            else:
+                elements[0] = themed_header(style, literal(phase.header.get("title", "")), art, badge,
+                                            layout=phase.header_layout, session_tag=session_tag,
+                                            identity_label=identity_label)
         if short_reply and not starflow:
             elements[0]["padding"] = "2px 8px 2px 8px"
     # A character costs at least one encoded byte. Skip full serialization for
@@ -745,19 +951,22 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
             continuation["icon"] = {"tag": "custom_icon", "img_key": ripple_key}
         elements.append(continuation)
     if phase.terminal in {"cancel", "error"}:
+        notice_text = (("Partial output preserved." if phase.body else "No complete reply generated.") if en
+                       else ("已有内容已保留。" if phase.body else "本次未生成完整答复。"))
         elements.append({"tag": "markdown", "element_id": "notice", "text_size": "notation",
-                         "content": "已有内容已保留。" if phase.body else "本次未生成完整答复。"})
+                         "content": notice_text})
     if phase.terminal:
         metrics["eta"] = {**metrics.get("eta", {}), "state": "finished"}
     # The summary IS the disclosure header: one footer line, no second panel.
     compact = bool(phase.identity.route.thread)
     line = (starflow_line(metrics, minimal=phase.compact_footer, reported_only=phase.native_flow,
-                          show_rate=bool(phase.body) and not tool_running) if flow else
+                          show_rate=bool(phase.body) and not tool_running, locale=locale) if flow else
             metric_lines(metrics, compact=compact, minimal=phase.compact_footer, starflow=starflow)[0])
     content = literal(line)
-    loop = str(metrics["iteration"]) if metrics.get("iteration") else "—" if compact else "待启动"
+    loop = str(metrics["iteration"]) if metrics.get("iteration") else "—" if (compact or en) else "待启动"
     number = "" if phase.native_flow and not metrics.get("iteration") else f" {loop}"
-    title = f"**Agentloop{number}**" + (f"<font color='grey'> · {content}</font>" if line else "")
+    loop_label = "Loop" if en else "Agentloop"
+    title = f"**{loop_label}{number}**" + (f"<font color='grey'> · {content}</font>" if line else "")
     rows = activity_rows(phase, metrics)
     if not phase.scene_flow:
         elements.append({"tag": "hr", "element_id": "metrics_rule"})
@@ -785,7 +994,7 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
     if themed and not starflow:
         doc["config"]["style"] = {"color": colors(THEMES[style])}
     if phase.scene_flow:
-        if scene.background:
+        if scene.background and not transient_done:
             doc["config"]["style"] = {"color": colors(scene)}
         doc["body"]["vertical_spacing"] = "8px"
         doc["body"]["padding"] = "10px 12px 10px 12px"
@@ -884,7 +1093,7 @@ def feishu_markdown_projection(text: str) -> str:
                     # hyphen list to a sentence ending in a Chinese full stop.
                     # Keep text, item contents and other paragraph breaks exact.
                     (list_item(after) and (prev.rstrip().endswith(("：", ":"))
-                     or (prev.endswith("。\n") and after.startswith("- "))
+                     or (bool(re.search(r"[。！？.!?✅✓☑️✨🌙⭐🔥💡📌👉🎯]\n$", prev)) and after.startswith("- "))
                      or re.fullmatch(r"\*\*[^\n]+\*\*\n?", prev))
                      and not heading(prev) and not table(prev) and not list_item(prev)) or
                     (list_item(prev) and not list_item(after) and i + 1 not in rules
@@ -920,7 +1129,7 @@ def feishu_markdown_projection(text: str) -> str:
     pattern = re.compile(r"^```[A-Za-z0-9_+.-]*\n[\s\S]*?^```(?=\n|$)", re.MULTILINE)
     for match in pattern.finditer(text):
         prefix = outside(text[end:match.start()])
-        if prefix.endswith("\n\n"):
+        if prefix.endswith("\n"):
             tail = prefix.rstrip("\n")
             prefix = tail + ("\n" if tail.split("\n")[-1].startswith("|") else "")
         block = match.group()

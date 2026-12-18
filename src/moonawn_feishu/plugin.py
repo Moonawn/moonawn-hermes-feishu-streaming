@@ -744,12 +744,17 @@ def adapter_class(native):
             controls = getattr(self, "_moonawn_controls", None)
             header = controls.display_snapshot(source) if controls else None
             identity = getattr(self, "_moonawn_identity", None) or {}
-            if identity.get("identity_label") or identity.get("default_style"):
+            if (identity.get("identity_label") or identity.get("default_style")
+                    or identity.get("locale") or identity.get("transient_banner")):
                 merged = dict(header or {})
                 if identity.get("identity_label") and not merged.get("identity_label"):
                     merged["identity_label"] = identity["identity_label"]
                 if identity.get("profile_name") and not merged.get("profile_name"):
                     merged["profile_name"] = identity["profile_name"]
+                if identity.get("locale") and not merged.get("locale"):
+                    merged["locale"] = identity["locale"]
+                if identity.get("transient_banner") and "transient_banner" not in merged:
+                    merged["transient_banner"] = True
                 if identity.get("default_style") and not merged.get("style"):
                     style = identity["default_style"]
                     from .headers import SCENES
