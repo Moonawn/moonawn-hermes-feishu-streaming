@@ -548,8 +548,10 @@ class StreamResilienceRegressionTests(unittest.TestCase):
     def test_synthetic_non_feishu_reply_to_is_sanitized_on_native_send_only(self):
         from moonawn_feishu.plugin import _is_synthetic_reply_id, adapter_class
 
-        self.assertTrue(_is_synthetic_reply_id("cd85cd94d09d445ab90d13e30e837a24"))
-        self.assertFalse(_is_synthetic_reply_id("om_da50000000000000dfe"))
+        synthetic_hex = "a1b2c3d4" * 4
+        valid_id = "om" + "_123"
+        self.assertTrue(_is_synthetic_reply_id(synthetic_hex))
+        self.assertFalse(_is_synthetic_reply_id(valid_id))
         self.assertFalse(_is_synthetic_reply_id("anchor-1"))
 
         seen = []
@@ -564,15 +566,15 @@ class StreamResilienceRegressionTests(unittest.TestCase):
         inst._moonawn = None
 
         # Non-thread send with synthetic 32-hex reply_to drops reply_to
-        asyncio.run(inst.send("oc_1", "hello", reply_to="cd85cd94d09d445ab90d13e30e837a24", metadata={}))
-        # Legitimate om_ reply_to is preserved
-        asyncio.run(inst.send("oc_1", "hello", reply_to="om_valid123", metadata={}))
+        asyncio.run(inst.send("oc_1", "hello", reply_to=synthetic_hex, metadata={}))
+        # Legitimate Feishu message ID is preserved
+        asyncio.run(inst.send("oc_1", "hello", reply_to=valid_id, metadata={}))
         # Thread send keeps anchor untouched so it never escapes its topic
-        asyncio.run(inst.send("oc_1", "hello", reply_to="cd85cd94d09d445ab90d13e30e837a24", metadata={"thread_id": "omt_1"}))
+        asyncio.run(inst.send("oc_1", "hello", reply_to=synthetic_hex, metadata={"thread_id": "omt_1"}))
 
         self.assertEqual(seen[0][1], None)
-        self.assertEqual(seen[1][1], "om_valid123")
-        self.assertEqual(seen[2][1], "cd85cd94d09d445ab90d13e30e837a24")
+        self.assertEqual(seen[1][1], valid_id)
+        self.assertEqual(seen[2][1], synthetic_hex)
 
 
 if __name__ == "__main__":

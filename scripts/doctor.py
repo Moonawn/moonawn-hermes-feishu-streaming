@@ -35,6 +35,18 @@ def _check_proxy(host: str) -> tuple[str, str]:
     proxies = urllib.request.getproxies()
     if bypassed or not proxies:
         return "OK", f"{host} bypasses proxy (NO_PROXY / direct)"
+    # Also check macOS launchd gateway plist when doctor is invoked from a regular shell.
+    plist = Path.home() / "Library" / "LaunchAgents" / "ai.hermes.gateway.plist"
+    if plist.is_file():
+        try:
+            import plistlib
+            with plist.open("rb") as fh:
+                env = (plistlib.load(fh).get("EnvironmentVariables") or {})
+            np = env.get("NO_PROXY") or env.get("no_proxy") or ""
+            if any(tok.strip() in {host, ".feishu.cn", "*.feishu.cn"} for tok in np.split(",")):
+                return "OK", f"{host} bypasses proxy in ai.hermes.gateway.plist (NO_PROXY={np})"
+        except Exception:
+            pass
     return "WARN", f"{host} currently routes through system proxy {proxies.get('https') or proxies.get('http')}"
 
 
@@ -97,14 +109,14 @@ def _check_profile(label: str, home: Path) -> list[tuple[str, str, str]]:
     return results
 
 
-def _check_adapter_contracts(plugin_src: Path) -> tuple[str, str]:
+def _check_adapter_contracts(plugin_src: Path, home: Path) -> tuple[str, str]:
     try:
         if str(plugin_src) not in sys.path:
             sys.path.insert(0, str(plugin_src))
         from moonawn_feishu.plugin import adapter_class  # noqa: F401
-        vendor_root = plugin_src.parent
-        if (vendor_root / "starflow_official" / "__init__.py").is_file() and str(vendor_root) not in sys.path:
-            sys.path.insert(0, str(vendor_root))
+        for candidate in (plugin_src.parent, home / "plugins" / "moonawn-feishu"):
+            if (candidate / "starflow_official" / "__init__.py").is_file() and str(candidate) not in sys.path:
+                sys.path.insert(0, str(candidate))
         from starflow_official.adapter import FeishuAdapter
         cls = adapter_class(FeishuAdapter)
         checked = 0
@@ -150,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     plugin_src = Path(__file__).resolve().parents[1] / "src"
     if not (plugin_src / "moonawn_feishu").is_dir():
         plugin_src = home / "plugins" / "moonawn-feishu"
-    st, msg = _check_adapter_contracts(plugin_src)
+    st, msg = _check_adapter_contracts(plugin_src, home)
     checks.append((st, "plugin:contracts", msg))
 
     checks.extend(_check_profile("default", home))
