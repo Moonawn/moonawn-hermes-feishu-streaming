@@ -21,7 +21,7 @@ import time
 
 from .engine import Engine
 from .feishu_transport import FeishuTransport, LarkSDKWire
-from .identity_profile import resolve_profile_identity, resolve_profile_name
+from .identity_profile import resolve_profile_identity, resolve_profile_name, resolve_recipient_identity
 from .model import Conflict, Route, digest
 from .runtime import CapacityExceeded, Mailbox, Runtime, Scope
 from .store import Store
@@ -777,14 +777,24 @@ def adapter_class(native):
             controls = getattr(self, "_moonawn_controls", None)
             header = controls.display_snapshot(source) if controls else None
             identity = getattr(self, "_moonawn_identity", None) or {}
+            recipient = resolve_recipient_identity(
+                source,
+                admin_ids=getattr(self, "_admins", None),
+                show_recipient=identity.get("show_recipient", "group"),
+            )
             if (identity.get("identity_label") or identity.get("default_style")
                     or identity.get("locale") or identity.get("transient_banner")
-                    or identity.get("header_mode")):
+                    or identity.get("header_mode") or identity.get("role_badge")
+                    or recipient):
                 merged = dict(header or {})
                 if identity.get("identity_label") and not merged.get("identity_label"):
                     merged["identity_label"] = identity["identity_label"]
                 if identity.get("profile_name") and not merged.get("profile_name"):
                     merged["profile_name"] = identity["profile_name"]
+                if identity.get("role_badge") and not merged.get("role_badge"):
+                    merged["role_badge"] = identity["role_badge"]
+                if identity.get("role_color") and not merged.get("role_color"):
+                    merged["role_color"] = identity["role_color"]
                 if identity.get("locale") and not merged.get("locale"):
                     merged["locale"] = identity["locale"]
                 if identity.get("transient_banner") and "transient_banner" not in merged:
@@ -802,6 +812,9 @@ def adapter_class(native):
                     for art_stage, art_key in (getattr(self, "_moonawn_identity_art", None) or {}).items():
                         if art_key and not merged.get(art_stage):
                             merged[art_stage] = art_key
+                for rk, rv in recipient.items():
+                    if rv and rk not in merged:
+                        merged[rk] = rv
                 header = merged
             return Scope(route, str(session_key), str(inbound_id), header)
 

@@ -1,6 +1,6 @@
 <div align="center">
 
-# 心流 · Hermes Feishu Streaming
+# Starflow · Hermes Feishu Streaming Plugin
 
 ### Follow the progress. Keep the answer clear.
 
@@ -8,7 +8,7 @@
 
 [Preview](#preview) · [Quick start](#quick-start) · [Installation](docs/installation.md) · [User guide](docs/session-experience.md)
 
-[![CI](https://github.com/Moonawn/moonawn-hermes-feishu-streaming/actions/workflows/ci.yml/badge.svg)](https://github.com/Moonawn/moonawn-hermes-feishu-streaming/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/Moonawn/starflow-hermes-feishu-streaming/actions/workflows/ci.yml/badge.svg)](https://github.com/Moonawn/starflow-hermes-feishu-streaming/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 </div>
 
@@ -72,13 +72,13 @@ A dedicated bot executed a task using fictional event data. This GIF combines th
 
 ## Quick start
 
-Download the [prerelease ZIP and SHA-256](https://github.com/Moonawn/moonawn-hermes-feishu-streaming/releases/tag/v0.3.0rc9), then follow [installation and rollback](docs/installation.md) for an isolated test instance.
+Download the [prerelease ZIP and SHA-256](https://github.com/Moonawn/starflow-hermes-feishu-streaming/releases/tag/v0.3.0rc9), then follow [installation and rollback](docs/installation.md) for an isolated test instance.
 
 Requires **Python 3.11+, Unix and Hermes 0.22.1, 0.23.5 or 1.0.2**. The Python plugin reuses the host's native Feishu SDK, authentication and permissions.
 
 ```sh
-git clone https://github.com/Moonawn/moonawn-hermes-feishu-streaming.git
-cd moonawn-hermes-feishu-streaming
+git clone https://github.com/Moonawn/starflow-hermes-feishu-streaming.git
+cd starflow-hermes-feishu-streaming
 python3 scripts/verify.py
 python3 scripts/build_release.py
 ```
@@ -122,6 +122,6 @@ Isolated live acceptance covered session switching, two parallel threads, stop i
 
 Inspired by the card design in the [official OpenClaw Feishu plugin](https://github.com/larksuite/openclaw-lark) and maintenance experience from the earlier [HLS fork](https://github.com/Moonawn/hermes-lark-streaming) ([upstream](https://github.com/Aowen-Nowor/hermes-lark-streaming)). [Credits](ACKNOWLEDGEMENTS.md) · [Third-party notices](docs/THIRD_PARTY_NOTICES.md)
 
-[User guide](docs/session-experience.md) · [Issues](https://github.com/Moonawn/moonawn-hermes-feishu-streaming/issues) · [MIT License](LICENSE) · [简体中文](README.md)
+[User guide](docs/session-experience.md) · [Issues](https://github.com/Moonawn/starflow-hermes-feishu-streaming/issues) · [MIT License](LICENSE) · [简体中文](README.md)
 
 Copyright (c) 2026 Moonawn.

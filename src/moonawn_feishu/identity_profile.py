@@ -14,6 +14,9 @@ from .headers import SCENES, THEMES
 
 _SAFE_PROFILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 _SAFE_LABEL = re.compile(r"[^\w\u4e00-\u9fff·\- ]+", re.UNICODE)
+_INTERNAL_ID = re.compile(r"^(?:ou|oc|om|omt|on|cli)_[A-Za-z0-9]+$")
+_VALID_ROLE_COLORS = frozenset({"blue", "indigo", "purple", "turquoise", "green", "orange", "wathet", "violet", "grey", "neutral"})
+_VALID_SHOW_RECIPIENT = frozenset({"group", "always", "off"})
 
 
 def sanitize_identity_label(value: str | None, *, limit: int = 16) -> str:
@@ -21,9 +24,53 @@ def sanitize_identity_label(value: str | None, *, limit: int = 16) -> str:
         return ""
     cleaned = _SAFE_LABEL.sub("", value).strip()
     cleaned = " ".join(cleaned.split())
-    if not cleaned or "://" in cleaned or cleaned.lower().startswith(("sk-", "sk_")):
+    if not cleaned or "://" in cleaned or cleaned.lower().startswith(("sk-", "sk_")) or _INTERNAL_ID.fullmatch(cleaned):
         return ""
     return cleaned[:limit]
+
+
+def sanitize_recipient_label(value: str | None, *, limit: int = 24) -> str:
+    """Sanitize a Feishu speaker/user display name for public card context."""
+    return sanitize_identity_label(value, limit=limit)
+
+
+def resolve_recipient_identity(
+    source,
+    *,
+    admin_ids=None,
+    show_recipient: str = "group",
+) -> dict:
+    """Resolve safe public recipient identity from an inbound SessionSource.
+
+    Never performs network I/O and never exposes raw platform OpenIDs/UnionIDs.
+    By default (``show_recipient="group"``), recipient attribution appears only
+    in multi-user group/channel/thread chats so DMs remain uncluttered.
+    """
+    mode = str(show_recipient or "group").strip().lower()
+    if mode not in _VALID_SHOW_RECIPIENT:
+        mode = "group"
+    if mode == "off" or source is None:
+        return {}
+    chat_type = str(getattr(source, "chat_type", "") or "").strip().lower()
+    is_group = chat_type in {"group", "channel", "thread"}
+    if mode == "group" and not is_group:
+        return {}
+    name = sanitize_recipient_label(getattr(source, "user_name", None))
+    admins = {str(x) for x in (admin_ids or ()) if x}
+    sender_ids = {
+        str(x) for x in (
+            getattr(source, "user_id", None),
+            getattr(source, "user_id_alt", None),
+        ) if x
+    }
+    is_owner = bool(admins and sender_ids and (sender_ids & admins))
+    if not name and not is_owner:
+        return {}
+    return {
+        "recipient_name": name,
+        "recipient_role": "owner" if is_owner else "member",
+        "chat_type": chat_type or ("group" if is_group else "dm"),
+    }
 
 
 def resolve_profile_name(home_path: Path, explicit: str | None = None) -> str:
@@ -121,11 +168,43 @@ def resolve_profile_identity(
     if header_mode not in {"studio", "classic"}:
         header_mode = ""
 
+    prof_suffix = re.sub(r"[^A-Za-z0-9]+", "_", profile_name).upper()
+    raw_role_badge = (
+        source_env.get(f"MOONAWN_FEISHU_ROLE_BADGE_{prof_suffix}")
+        or source_env.get("MOONAWN_FEISHU_ROLE_BADGE")
+        or file_cfg.get("role_badge")
+        or ""
+    )
+    role_badge = sanitize_identity_label(raw_role_badge, limit=16)
+
+    raw_role_color = (
+        source_env.get(f"MOONAWN_FEISHU_ROLE_COLOR_{prof_suffix}")
+        or file_cfg.get("role_color")
+        or ""
+    )
+    role_color = str(raw_role_color).strip().lower()
+    if role_color not in _VALID_ROLE_COLORS:
+        role_color = ""
+
+    raw_show_recipient = (
+        source_env.get(f"MOONAWN_FEISHU_SHOW_RECIPIENT_{prof_suffix}")
+        or source_env.get("MOONAWN_FEISHU_SHOW_RECIPIENT")
+        or file_cfg.get("show_recipient")
+        or ""
+    )
+    show_recipient = str(raw_show_recipient).strip().lower()
+    if show_recipient not in _VALID_SHOW_RECIPIENT:
+        show_recipient = ""
+
     if profile_name != "default":
         if not label:
             label = sanitize_identity_label(profile_name)
         if not default_style:
             default_style = "dust"
+        if not role_badge:
+            role_badge = "Subagent" if locale == "en" else "子体"
+        if not role_color:
+            role_color = "blue"
 
     result = {
         "profile_name": profile_name,
@@ -138,4 +217,10 @@ def resolve_profile_identity(
         result["transient_banner"] = True
     if header_mode:
         result["header_mode"] = header_mode
+    if role_badge:
+        result["role_badge"] = role_badge
+    if role_color:
+        result["role_color"] = role_color
+    if show_recipient:
+        result["show_recipient"] = show_recipient
     return result

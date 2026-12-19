@@ -931,6 +931,8 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                    and not phase.tool_count and not phase.tools and not phase.identity.phase
                    and metrics.get("iteration", 0) in (0, 1))
     identity_label = literal(phase.header.get("identity_label", "")) if phase.header.get("identity_label") else ""
+    role_badge = literal(phase.header.get("role_badge", "")) if phase.header.get("role_badge") else ""
+    role_color = str(phase.header.get("role_color") or "blue")
     brand_name = identity_label or "HERMES"
     brand = md(f"<font color='green'>✦</font>  **{brand_name}**" if short_reply else
                f"<font color='cus-2'>✦</font>  <font color='cus-1'>**{brand_name}**</font>")
@@ -979,6 +981,8 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                 elements[0] = compact_identity_header(
                     literal(topic) if len(topic) <= 12 else "",
                     identity_label=identity_label,
+                    role_badge=role_badge,
+                    role_color=role_color,
                 )
             elif studio_mode:
                 elapsed_s = metrics.get("elapsed_s", metrics.get("elapsed"))
@@ -1001,10 +1005,22 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                     badge_col = "neutral"
                     sub_txt = elapsed_txt
                 elif tool_running:
-                    running_tools = [t["label"] for k, t in phase.tools.items() if k != "approval" and t["state"] == "running"]
+                    running_entries = [t for k, t in phase.tools.items() if k != "approval" and t["state"] == "running"]
                     badge_txt = "Running" if en else "调用中"
                     badge_col = "orange"
-                    sub_txt = (safe_tool_label(running_tools[0])[:16] + "…") if len(running_tools) == 1 else (f"{len(running_tools)} tools…" if en else f"{len(running_tools)} 项调用…")
+                    if len(running_entries) == 1:
+                        rt = running_entries[0]
+                        rt_label = safe_tool_label(rt["label"])
+                        rt_preview = str((rt.get("data") or {}).get("preview") or "")
+                        if rt_label == "delegate_task" and rt_preview.startswith("↳ Delegate "):
+                            target_txt = rt_preview[len("↳ Delegate "):].strip()
+                            sub_txt = f"→ {target_txt[:16]}…"
+                            badge_col = "purple"
+                            badge_txt = "Delegating" if en else "委派中"
+                        else:
+                            sub_txt = rt_label[:16] + "…"
+                    else:
+                        sub_txt = f"{len(running_entries)} tools…" if en else f"{len(running_entries)} 项调用…"
                 elif phase.body:
                     badge_txt = "Streaming" if en else "输出中"
                     badge_col = "turquoise"
@@ -1018,6 +1034,8 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                     art,
                     scene,
                     identity_label=identity_label,
+                    role_badge=role_badge,
+                    role_color=role_color,
                     sub_text=literal(sub_txt),
                     badge_text=literal(badge_txt),
                     badge_color=badge_col,
@@ -1025,7 +1043,8 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                 )
             else:
                 elements[0] = scene_header(literal(topic) if len(topic) <= 5 else "", art, scene,
-                                           identity_label=identity_label, locale=locale)
+                                           identity_label=identity_label, role_badge=role_badge,
+                                           role_color=role_color, locale=locale)
             # The host's public interim message is transient, never part of the
             # cumulative answer, the chat summary or the final read-back.
             if not (phase.body or phase.terminal or waiting) and metrics.get("progress"):
@@ -1046,6 +1065,26 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                                             identity_label=identity_label)
         if short_reply and not starflow:
             elements[0]["padding"] = "2px 8px 2px 8px"
+    # Optional recipient attribution bar (kept outside the answer element so
+    # body_text() and CardKit update_body streaming stay 100% pure).
+    recipient_name = literal(phase.header.get("recipient_name", "")) if phase.header.get("recipient_name") else ""
+    recipient_role = str(phase.header.get("recipient_role") or "")
+    recipient_chat = str(phase.header.get("chat_type") or "")
+    if recipient_name or recipient_role == "owner":
+        if recipient_chat == "dm":
+            lead = "↳ DM ·" if en else "↳ 私聊 ·"
+            display_who = f"**{recipient_name}**" if recipient_name else ("**Owner**" if en else "**本人**")
+            rec_content = f"<font color='grey'>{lead}</font>  {display_who}"
+        elif recipient_role == "owner":
+            lead = "↳ To" if en else "↳ 回复"
+            tag = "<text_tag color='indigo'>Owner</text_tag>" if en else "<text_tag color='indigo'>主人</text_tag>"
+            who = f"**✦ {recipient_name}**  " if recipient_name else ""
+            rec_content = f"<font color='grey'>{lead}</font>  {who}{tag}"
+        else:
+            lead = "↳ To" if en else "↳ 回复"
+            tag = "<text_tag color='neutral'>Member</text_tag>" if en else "<text_tag color='neutral'>群成员</text_tag>"
+            rec_content = f"<font color='grey'>{lead}</font>  **{recipient_name}**  {tag}"
+        elements.append({"tag": "markdown", "element_id": "recipient", "text_size": "notation", "content": rec_content})
     # A character costs at least one encoded byte. Skip full serialization for
     # clearly oversized snapshots. The Phase always retains the complete body.
     large_body = len(phase.body) > CARD_BYTES

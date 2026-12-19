@@ -13,8 +13,8 @@ license = {file = "LICENSE"}
 authors = [{name = "Moonawn"}]
 
 [project.urls]
-Repository = "https://github.com/Moonawn/moonawn-hermes-feishu-streaming"
-Issues = "https://github.com/Moonawn/moonawn-hermes-feishu-streaming/issues"
+Repository = "https://github.com/Moonawn/starflow-hermes-feishu-streaming"
+Issues = "https://github.com/Moonawn/starflow-hermes-feishu-streaming/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,6 +1,6 @@
 <div align="center">
 
-# 心流 · Hermes 飞书流式交互
+# Starflow 心流 · Hermes 飞书流式插件
 
 ### 看见进展，也看清答案。
 
@@ -8,7 +8,7 @@
 
 [效果预览](#效果预览) · [快速开始](#快速开始) · [安装接入](docs/installation.md) · [使用指南](docs/session-experience.md)
 
-[![CI](https://github.com/Moonawn/moonawn-hermes-feishu-streaming/actions/workflows/ci.yml/badge.svg)](https://github.com/Moonawn/moonawn-hermes-feishu-streaming/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/Moonawn/starflow-hermes-feishu-streaming/actions/workflows/ci.yml/badge.svg)](https://github.com/Moonawn/starflow-hermes-feishu-streaming/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 </div>
 
@@ -85,13 +85,13 @@
 
 ## 快速开始
 
-可直接下载 [预发布安装包与 SHA-256](https://github.com/Moonawn/moonawn-hermes-feishu-streaming/releases/tag/v0.3.0rc9)，按 [安装与回退说明](docs/installation.md) 接入专用测试实例。
+可直接下载 [预发布安装包与 SHA-256](https://github.com/Moonawn/starflow-hermes-feishu-streaming/releases/tag/v0.3.0rc9)，按 [安装与回退说明](docs/installation.md) 接入专用测试实例。
 
 从源码构建需要 **Python 3.11+、Unix、Hermes 0.22.1、0.23.5 或 1.0.2**。运行时为 Python，复用宿主的原生 Feishu SDK、认证与权限。
 
 ```sh
-git clone https://github.com/Moonawn/moonawn-hermes-feishu-streaming.git
-cd moonawn-hermes-feishu-streaming
+git clone https://github.com/Moonawn/starflow-hermes-feishu-streaming.git
+cd starflow-hermes-feishu-streaming
 python3 scripts/verify.py
 python3 scripts/build_release.py
 ```
@@ -135,6 +135,6 @@ HTML 仅用于离线交互预览，Playwright 脚本用于布局检查，均不�
 
 参考 [OpenClaw 飞书官方插件](https://github.com/larksuite/openclaw-lark) 的卡片设计，以及此前 [HLS fork](https://github.com/Moonawn/hermes-lark-streaming)（[原项目](https://github.com/Aowen-Nowor/hermes-lark-streaming)）的维护经验。[来源说明](ACKNOWLEDGEMENTS.md) · [第三方许可](docs/THIRD_PARTY_NOTICES.md)
 
-[使用指南](docs/session-experience.md) · [问题反馈](https://github.com/Moonawn/moonawn-hermes-feishu-streaming/issues) · [MIT License](LICENSE) · [English](README.en.md)
+[使用指南](docs/session-experience.md) · [问题反馈](https://github.com/Moonawn/starflow-hermes-feishu-streaming/issues) · [MIT License](LICENSE) · [English](README.en.md)
 
 Copyright (c) 2026 Moonawn.

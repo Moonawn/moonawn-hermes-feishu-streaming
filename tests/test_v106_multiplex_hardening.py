@@ -576,6 +576,88 @@ class StreamResilienceRegressionTests(unittest.TestCase):
         self.assertEqual(seen[1][1], valid_id)
         self.assertEqual(seen[2][1], synthetic_hex)
 
+    def test_child_agent_role_badge_and_group_recipient_distinction(self):
+        from moonawn_feishu.identity_profile import resolve_profile_identity, resolve_recipient_identity
+        from moonawn_feishu.render import body_text, render
+
+        # Child profile automatically receives Subagent role badge in en locale
+        child_id = resolve_profile_identity("work", env={"MOONAWN_FEISHU_LOCALE": "en"})
+        self.assertEqual(child_id["identity_label"], "work")
+        self.assertEqual(child_id["default_style"], "dust")
+        self.assertEqual(child_id["role_badge"], "Subagent")
+        self.assertEqual(child_id["role_color"], "blue")
+
+        # Group chat owner vs member vs DM suppression vs raw platform ID rejection
+        owner_src = types.SimpleNamespace(chat_type="group", user_id="admin-1", user_id_alt="", user_name="安月")
+        member_src = types.SimpleNamespace(chat_type="group", user_id="user-2", user_id_alt="", user_name="Alice")
+        dm_src = types.SimpleNamespace(chat_type="dm", user_id="admin-1", user_id_alt="", user_name="安月")
+        raw_id_src = types.SimpleNamespace(chat_type="group", user_id="user-3", user_id_alt="", user_name="ou" + "_secret999")
+
+        owner_rec = resolve_recipient_identity(owner_src, admin_ids={"admin-1"}, show_recipient="group")
+        member_rec = resolve_recipient_identity(member_src, admin_ids={"admin-1"}, show_recipient="group")
+        dm_rec = resolve_recipient_identity(dm_src, admin_ids={"admin-1"}, show_recipient="group")
+        raw_rec = resolve_recipient_identity(raw_id_src, admin_ids={"admin-1"}, show_recipient="group")
+
+        self.assertEqual(owner_rec, {"recipient_name": "安月", "recipient_role": "owner", "chat_type": "group"})
+        self.assertEqual(member_rec, {"recipient_name": "Alice", "recipient_role": "member", "chat_type": "group"})
+        self.assertEqual(dm_rec, {})
+        self.assertEqual(raw_rec, {})
+
+        # Render child card in group chat replying to owner: header has Subagent tag,
+        # recipient element is separate from answer, and body_text stays 100% pure.
+        phase = Phase(Identity(Route("a", "a", "work", "c"), "t-child-owner"))
+        phase.header = {
+            "style": "starflow",
+            "edition": "dust",
+            "header_mode": "studio",
+            "locale": "en",
+            "identity_label": "Work",
+            "role_badge": "Subagent",
+            "role_color": "blue",
+            "png": "img_still",
+            **owner_rec,
+        }
+        phase.body = "Done with report."
+        phase.terminal = "final"
+        phase.metrics = {"elapsed_s": 4.2, "iteration": 1}
+        card = render(phase)
+        self.assertEqual(body_text(card), "Done with report.")
+        els = card["body"]["elements"]
+        status_json = json.dumps(els[0], ensure_ascii=False)
+        self.assertIn("Work", status_json)
+        self.assertIn("Subagent", status_json)
+        recipient_el = next((e for e in els if e.get("element_id") == "recipient"), None)
+        self.assertIsNotNone(recipient_el)
+        self.assertIn("安月", recipient_el["content"])
+        self.assertIn("Owner", recipient_el["content"])
+
+        # Delegating state on main profile highlights target child profile
+        del_phase = Phase(Identity(Route("a", "a", "default", "c"), "t-delegate"))
+        del_phase.header = {
+            "style": "starflow",
+            "edition": "veil",
+            "header_mode": "studio",
+            "locale": "en",
+            "identity_label": "月芒",
+            "gif": "img_gif",
+            **member_rec,
+        }
+        del_phase.tools = {
+            "call-del": {
+                "label": "delegate_task",
+                "state": "running",
+                "data": {"preview": "↳ Delegate work"},
+            }
+        }
+        del_card = render(del_phase)
+        del_header_json = json.dumps(del_card["body"]["elements"][0], ensure_ascii=False)
+        self.assertIn("Delegating", del_header_json)
+        self.assertIn("→ work", del_header_json)
+        rec_member_el = next((e for e in del_card["body"]["elements"] if e.get("element_id") == "recipient"), None)
+        self.assertIsNotNone(rec_member_el)
+        self.assertIn("Alice", rec_member_el["content"])
+        self.assertIn("Member", rec_member_el["content"])
+
 
 if __name__ == "__main__":
     unittest.main()
