@@ -274,10 +274,13 @@ class ManagedConsumer:
         if self.session.phase.terminal or self._runtime_closed():
             return
         phase = self.session.phase
+        now = self._metrics_clock()
         if not (phase.body or phase.tools or self._progress or phase.create_attempted
                 or phase.clarify_prompt or self.telemetry.waiting or terminal and success):
-            return  # a silent run must not publish a statistics-only reply
-        now = self._metrics_clock()
+            delay = phase.header.get("thinking_card_delay_s")
+            if terminal or not (type(delay) in (int, float) and delay > 0
+                                and self.telemetry.iteration >= 1 and now - self.telemetry.started >= delay):
+                return  # a silent run must not publish a statistics-only reply
         state, usage = self.telemetry.refresh_state()
         if state != self._metric_state:
             self._metric_at = 0  # loop/tool/wait changes never wait for the quiet timer
@@ -785,7 +788,7 @@ def adapter_class(native):
             if (identity.get("identity_label") or identity.get("default_style")
                     or identity.get("locale") or identity.get("transient_banner")
                     or identity.get("header_mode") or identity.get("role_badge")
-                    or recipient):
+                    or identity.get("thinking_card_delay_s") or recipient):
                 merged = dict(header or {})
                 if identity.get("identity_label") and not merged.get("identity_label"):
                     merged["identity_label"] = identity["identity_label"]
@@ -801,6 +804,8 @@ def adapter_class(native):
                     merged["transient_banner"] = True
                 if identity.get("header_mode") and not merged.get("header_mode"):
                     merged["header_mode"] = identity["header_mode"]
+                if identity.get("thinking_card_delay_s"):
+                    merged.setdefault("thinking_card_delay_s", identity["thinking_card_delay_s"])
                 if identity.get("default_style") and not merged.get("style"):
                     style = identity["default_style"]
                     from .headers import SCENES
@@ -845,10 +850,11 @@ def adapter_class(native):
                     self._moonawn_home, getattr(self, "_owner_profile", None))
                 self._moonawn_identity = resolve_profile_identity(
                     self._moonawn_profile_name, home_path=self._moonawn_home)
-                store = None
+                store = wire = None
                 try:
                     store = Store(self._moonawn_home / "moonawn-feishu" / "delivery.db")
-                    transport = FeishuTransport(store, LarkSDKWire(self._client, self._run_blocking),
+                    wire = LarkSDKWire(self._client, self._run_blocking)
+                    transport = FeishuTransport(store, wire,
                                                 tenant=self._app_id, bot=self._app_id, profile=self._moonawn_profile)
                     from .activity_asset import prepare_galaxy, prepare_masthead, prepare_ripple, prepare_theme
                     ripple_key, masthead_key, galaxy_key = await asyncio.gather(
@@ -877,6 +883,8 @@ def adapter_class(native):
                     self._moonawn_diagnostics.start()
                 except Exception:
                     self._moonawn = None
+                    if wire is not None:
+                        wire.close()
                     if store is not None:
                         store.close()
                     await super().disconnect()
@@ -894,6 +902,9 @@ def adapter_class(native):
                             await self._moonawn_reactions.close()
                             self._moonawn_reactions = None
                     finally:
+                        wire = getattr(self._moonawn.engine.transport, "wire", None)
+                        if callable(getattr(wire, "close", None)):
+                            wire.close()
                         if self._moonawn_diagnostics:
                             await self._moonawn_diagnostics.close()
                             self._moonawn_diagnostics = None

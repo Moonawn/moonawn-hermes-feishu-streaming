@@ -6,6 +6,7 @@ sanitized public display labels and optional default header theme choices.
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -168,6 +169,12 @@ def resolve_profile_identity(
     if header_mode not in {"studio", "classic"}:
         header_mode = ""
 
+    raw_delay = source_env.get("MOONAWN_FEISHU_THINKING_CARD_DELAY_S", file_cfg.get("thinking_card_delay_s", 0))
+    try:
+        delay = float(str(raw_delay))
+    except ValueError:
+        delay = 0
+
     prof_suffix = re.sub(r"[^A-Za-z0-9]+", "_", profile_name).upper()
     raw_role_badge = (
         source_env.get(f"MOONAWN_FEISHU_ROLE_BADGE_{prof_suffix}")
@@ -217,6 +224,8 @@ def resolve_profile_identity(
         result["transient_banner"] = True
     if header_mode:
         result["header_mode"] = header_mode
+    if math.isfinite(delay) and delay > 0:
+        result["thinking_card_delay_s"] = min(30.0, max(0.5, delay))
     if role_badge:
         result["role_badge"] = role_badge
     if role_color:

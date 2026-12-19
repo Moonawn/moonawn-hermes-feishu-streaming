@@ -12,16 +12,20 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest.mock import AsyncMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from moonawn_feishu.diagnostics import Diagnostics
 from moonawn_feishu.engine import Engine, STREAM_RENEW_AGE_SECONDS
-from moonawn_feishu.feishu_transport import FeishuTransport, HTTPResult
+from moonawn_feishu.fake_lark import FakeLark
+from moonawn_feishu.feishu_transport import FeishuTransport, HTTPResult, LarkSDKWire
 from moonawn_feishu.identity_profile import resolve_profile_identity, resolve_profile_name
 from moonawn_feishu.model import Conflict, Event, Identity, Phase, Route
+from moonawn_feishu.plugin import Dispatch, ManagedConsumer, _dispatch, adapter_class
 from moonawn_feishu.render import render
+from moonawn_feishu.runtime import Runtime
 from moonawn_feishu.store import Store
 from moonawn_feishu.telemetry import TurnTelemetry
 from moonawn_feishu.tool_display import native_action, native_preview
@@ -59,6 +63,95 @@ class _SyntheticCardWire:
         return HTTPResult(200, {"code": 0, "data": {}})
 
 
+class SDKWireTests(unittest.IsolatedAsyncioTestCase):
+    class Native:
+        async def connect(self, **kwargs):
+            return True
+
+        async def disconnect(self):
+            pass
+
+    def setUp(self):
+        # The offline suite runs without the host's SDK or requests installed.
+        lark, self.http, self.requests = Mock(), Mock(), Mock()
+        builder = lark.BaseRequest.builder.return_value
+        builder.http_method.return_value = builder.uri.return_value = builder
+        builder.token_types.return_value = builder.body.return_value = builder
+        self.req = builder.build.return_value
+        self.req.uri, self.req.paths, self.req.queries = "/cards", {}, []
+        self.req.http_method.name, self.req.body = "PUT", {"sequence": 2}
+        lark.core.JSON.marshal.side_effect = json.dumps
+        self.http._build_url.side_effect = lambda domain, uri, paths: domain + uri
+        self.http._build_header.side_effect = lambda req, opt, conf: {"test": opt.tenant_access_token}
+        self.token = lark.core.token.manager.TokenManager.get_self_tenant_token
+        self.token.return_value = "fixture"
+        self.enterContext(patch.dict(sys.modules, {
+            "lark_oapi": lark, "lark_oapi.core": lark.core,
+            "lark_oapi.core.http.transport": self.http, "lark_oapi.core.token.manager": lark.core.token.manager,
+            "requests": self.requests, "requests.adapters": self.requests.adapters,
+        }))
+        self.conf = types.SimpleNamespace(domain="https://api.invalid", app_id="app", app_secret="fixture", timeout=7)
+        raw = types.SimpleNamespace(status_code=429, headers={"Retry-After": "3"}, content=b'{"code":200937}')
+        self.client = types.SimpleNamespace(_config=self.conf, request=Mock(return_value=types.SimpleNamespace(raw=raw)))
+        self.session = self.requests.Session.return_value
+        self.session.request.return_value = raw
+        self.expected = HTTPResult(429, {"code": 200937}, {"Retry-After": "3"})
+
+    async def test_reuses_pool_and_disconnect_closes_it(self):
+        wire = LarkSDKWire(self.client, asyncio.to_thread)
+        for method in ("POST", "PUT", "PATCH", "GET"):
+            body = None if method == "GET" else {"sequence": 2}
+            self.req.http_method.name, self.req.body = method, body
+            self.assertEqual(await wire.request(method, "/cards", body), self.expected)
+            self.session.request.assert_called_with(
+                method, self.conf.domain + "/cards", headers={"test": "fixture"}, params=[],
+                data=json.dumps(body).encode() if body else None, timeout=7)
+        self.requests.Session.assert_called_once_with()
+        self.requests.adapters.HTTPAdapter.assert_called_once_with(pool_connections=4, pool_maxsize=8)
+        self.session.mount.assert_called_once_with(self.conf.domain, self.requests.adapters.HTTPAdapter.return_value)
+        self.assertEqual(self.token.call_count, 4)
+        self.client.request.assert_not_called()
+
+        adapter = adapter_class(self.Native)()
+        adapter._moonawn = Mock(close=AsyncMock())
+        adapter._moonawn.engine.transport.wire = wire
+        await adapter.disconnect()
+        self.session.close.assert_called_once_with()
+
+    async def test_failed_connection_closes_pool(self):
+        adapter = adapter_class(self.Native)()
+        adapter._client, adapter._run_blocking, adapter._app_id = self.client, asyncio.to_thread, ""
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        with patch.dict(sys.modules, {"hermes_constants": types.SimpleNamespace(get_hermes_home=lambda: home)}):
+            with self.assertRaisesRegex(ValueError, "binding required"):
+                await adapter.connect()
+        self.session.close.assert_called_once_with()
+
+    async def test_missing_or_unsupported_config_uses_native_request(self):
+        del self.client._config
+        for config in (None, Mock(), types.SimpleNamespace(**vars(self.conf), app_type="other")):
+            if config is not None:
+                self.client._config = config
+            wire = LarkSDKWire(self.client, asyncio.to_thread)
+            self.assertEqual(await wire.request("PUT", "/cards", self.req.body), self.expected)
+            self.client.request.assert_called_with(self.req)
+        self.assertEqual(self.client.request.call_count, 3)
+        self.requests.Session.assert_not_called()
+
+    async def test_sdk_incompatibility_falls_back_only_before_dispatch(self):
+        wire = LarkSDKWire(self.client, asyncio.to_thread)
+        self.addCleanup(wire.close)
+        for error in (ImportError, AttributeError):
+            self.http._build_header.side_effect = error
+            self.assertEqual(await wire.request("PUT", "/cards", self.req.body), self.expected)
+        self.session.request.assert_not_called()
+        self.http._build_header.side_effect = None
+        self.session.request.side_effect = AttributeError
+        with self.assertRaises(AttributeError):
+            await wire.request("PUT", "/cards", self.req.body)
+        self.assertEqual(self.client.request.call_count, 2)
+
+
 class IdentityAndDelegationTests(unittest.TestCase):
     def test_profile_name_and_identity_defaults_preserve_backward_compat(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -89,6 +182,21 @@ class IdentityAndDelegationTests(unittest.TestCase):
             # Secret-looking labels must be stripped/ignored.
             bad = resolve_profile_identity("default", env={"MOONAWN_FEISHU_IDENTITY_LABEL": "sk-secret123456"})
             self.assertEqual(bad["identity_label"], "")
+
+    def test_thinking_card_delay_is_opt_in_and_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg = home / "moonawn-feishu" / "identity.json"
+            cfg.parent.mkdir()
+            cfg.write_text('{"thinking_card_delay_s": 2.75}', encoding="utf-8")
+            key = "thinking_card_delay_s"
+            self.assertEqual(resolve_profile_identity("default", home_path=home, env={})[key], 2.75)
+            for value, expected in (("0.1", 0.5), ("31", 30.0), ("1.25", 1.25),
+                                    ("0", None), ("-1", None), ("bad", None), ("nan", None), ("inf", None)):
+                with self.subTest(value=value):
+                    env = {"MOONAWN_FEISHU_THINKING_CARD_DELAY_S": value}
+                    identity = resolve_profile_identity("default", home_path=home, env=env)
+                    self.assertEqual(identity.get(key), expected)
 
     def test_identity_header_renders_for_child_profile(self):
         route = Route("app_w", "app_w", "prof_work", "oc_work")
@@ -172,6 +280,26 @@ class IdentityAndDelegationTests(unittest.TestCase):
         self.assertIn("CACHE", done_metrics)
         self.assertIn("TOKENS", done_metrics)
 
+    def test_studio_waiting_badge_overrides_live_activity_in_both_locales(self):
+        phase = Phase(Identity(Route("app", "app", "profile", "chat"), "turn"))
+        phase.header = {"style": "starflow", "edition": "veil", "header_mode": "studio",
+                        "png": "still", "gif": "animated"}
+        phase.metrics = {"waiting": True}
+        phase.body = "In progress"
+        phase.tools = {"call": {"label": "terminal", "state": "running"}}
+        for locale, waiting, confirm, choose in (("en", "Waiting", "Confirm", "Choose"),
+                                                ("zh", "等待确认", "待确认", "待选择")):
+            phase.header["locale"] = locale
+            for prompt, badge in (("", confirm), ("Pick one", choose)):
+                with self.subTest(locale=locale, prompt=prompt):
+                    phase.clarify_prompt = prompt
+                    columns = render(phase)["body"]["elements"][0]["columns"]
+                    self.assertIn(waiting, columns[0]["elements"][0]["content"])
+                    self.assertEqual(columns[1]["elements"][0]["img_key"], "still")
+                    self.assertEqual(columns[-1]["elements"][0]["content"], f"<text_tag color='orange'>{badge}</text_tag>")
+        phase.terminal = "final"
+        self.assertIn("✓ 已完成", json.dumps(render(phase)["body"]["elements"][0], ensure_ascii=False))
+
     def test_english_visual_kpi_dashboard_replaces_chinese_chrome(self):
         route = Route("app_1", "app_1", "prof_1", "oc_1")
         phase = Phase(Identity(route, "turn-en"))
@@ -214,6 +342,86 @@ class IdentityAndDelegationTests(unittest.TestCase):
         self.assertIn("后台看，流式已经恢复了。✅\n- 模型正在正常流式输出。", projected)
         # Ordinary paragraph-to-paragraph spacing must remain untouched.
         self.assertIn("飞书卡片连续更新成功。\n下一段提问。", projected)
+
+
+class ThinkingCardTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        store = Store(home / "delivery.db")
+        self.addCleanup(store.close)
+        self.fake = FakeLark()
+        self.adapter = adapter_class(object)()
+        self.adapter._moonawn_home = home
+        self.adapter._moonawn_profile, self.adapter._app_id = "profile", "app"
+        self.adapter._moonawn = Runtime(Engine(store, self.fake), interval=0)
+        self.addAsyncCleanup(self.adapter._moonawn.close)
+        self.now = 100.0
+
+    def consumer(self, env):
+        adapter = self.adapter
+        adapter._moonawn_identity = resolve_profile_identity("default", env=env)
+        constants = types.SimpleNamespace(get_hermes_home=lambda: adapter._moonawn_home)
+        with patch.dict(sys.modules, {"hermes_constants": constants}):
+            scope = adapter._moonawn_scope(types.SimpleNamespace(chat_id="chat"), "session", "inbound", "")
+        token = _dispatch.set(Dispatch(adapter, scope))
+        try:
+            consumer = ManagedConsumer(adapter, "chat")
+        finally:
+            _dispatch.reset(token)
+        consumer._metrics_clock = consumer.telemetry.clock = lambda: self.now
+        consumer.telemetry.started = self.now
+        agent = types.SimpleNamespace()
+        consumer.observe_agent(agent)
+        self.addCleanup(consumer.restore_callbacks)
+        return consumer, agent
+
+    async def tick(self, consumer, elapsed):
+        self.now = consumer.telemetry.started + elapsed
+        consumer._drain_mailbox()
+        consumer.update_metrics()
+        await consumer.session.queue.drain()
+
+    async def test_early_reveal_requires_step_and_elapsed_delay(self):
+        consumer, agent = self.consumer({"MOONAWN_FEISHU_THINKING_CARD_DELAY_S": "3",
+                                        "MOONAWN_FEISHU_DEFAULT_STYLE": "veil",
+                                        "MOONAWN_FEISHU_HEADER_MODE": "studio", "MOONAWN_FEISHU_LOCALE": "en"})
+        phase = consumer.session.phase
+        self.now = 101.0
+        agent.step_callback(1)
+        await self.tick(consumer, 2.99)
+        self.assertEqual(phase.metrics, {})
+        await self.tick(consumer, 3.0)
+        card = self.fake.cards[phase.card_id]["card"]
+        self.assertIn("Thinking", json.dumps(card["body"]["elements"][0]))
+        self.assertEqual((phase.body, phase.tools, phase.metrics["iteration"]), ("", {}, 1))
+        consumer.on_delta("Answer")
+        await self.tick(consumer, 3.1)
+        self.assertEqual(self.fake.history[-1][2], "Answer")
+        self.assertEqual(self.fake.counts["create"], 1)
+
+    async def test_elapsed_delay_without_a_model_step_stays_invisible(self):
+        consumer, _ = self.consumer({"MOONAWN_FEISHU_THINKING_CARD_DELAY_S": "1"})
+        self.assertEqual(consumer.session.phase.header["thinking_card_delay_s"], 1.0)
+        await self.tick(consumer, 60)
+        self.assertEqual(consumer.session.phase.metrics, {})
+        self.assertFalse(self.fake.cards)
+
+    async def test_default_stays_invisible_even_after_model_step(self):
+        consumer, agent = self.consumer({})
+        agent.step_callback(1)
+        await self.tick(consumer, 60)
+        self.assertEqual(consumer.session.phase.metrics, {})
+        self.assertFalse(self.fake.cards)
+
+    async def test_fast_no_reply_never_creates_a_card(self):
+        consumer, agent = self.consumer({"MOONAWN_FEISHU_THINKING_CARD_DELAY_S": "3"})
+        agent.step_callback(1)
+        consumer.on_delta("NO_REPLY")
+        await self.tick(consumer, 2)
+        with patch("moonawn_feishu.plugin.clean_final", return_value="NO_REPLY"):
+            self.assertFalse(await consumer.finalize_from_host("NO_REPLY"))
+        self.assertEqual(consumer.session.phase.delivery, "withdrawn")
+        self.assertFalse(self.fake.cards)
 
 
 class V106TelemetryTests(unittest.TestCase):

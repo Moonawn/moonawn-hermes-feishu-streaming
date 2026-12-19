@@ -41,6 +41,27 @@ class LarkSDKWire:
     def __init__(self, client, run_blocking):
         self.client, self.run_blocking = client, run_blocking
         self.observe = None
+        self._session = None
+        try:
+            conf = client._config
+            if not all(isinstance(v, str) and v for v in (conf.domain, conf.app_id, conf.app_secret)):
+                return
+            from lark_oapi.core import AppType
+            import requests
+            from requests.adapters import HTTPAdapter
+
+            if getattr(conf, "app_type", AppType.SELF) != AppType.SELF:
+                return  # leave other authentication modes to the SDK
+            session = requests.Session()
+            session.mount(conf.domain, HTTPAdapter(pool_connections=4, pool_maxsize=8))
+            self._session = session
+        except (AttributeError, ImportError):
+            pass  # native client without the optional pooling contract
+
+    def close(self):
+        if self._session is not None:
+            self._session.close()
+            self._session = None
 
     async def _call(self, function, request):
         from .diagnostics import measure, observe
@@ -54,14 +75,35 @@ class LarkSDKWire:
         with measure(self.observe, 'sdk_roundtrip'):
             return await self.run_blocking(invoke)
 
+    def _execute(self, request):
+        session = self._session
+        if session is not None:
+            try:
+                from lark_oapi.core import JSON, RequestOption
+                from lark_oapi.core.http.transport import _build_header, _build_url
+                from lark_oapi.core.token.manager import TokenManager
+
+                conf = self.client._config
+                option = RequestOption()
+                option.tenant_access_token = TokenManager.get_self_tenant_token(conf)
+                url = _build_url(conf.domain, request.uri, request.paths)
+                headers = _build_header(request, option, conf)
+                data = JSON.marshal(request.body).encode("utf-8") if request.body is not None else None
+                method, params, timeout = request.http_method.name, request.queries, conf.timeout
+            except (AttributeError, ImportError):
+                pass  # SDK internals changed
+            else:
+                # Never retry via the SDK once a write may have reached Feishu.
+                return session.request(method, url, headers=headers, params=params, data=data, timeout=timeout)
+        return self.client.request(request).raw
+
     async def request(self, method, path, body=None):
         import lark_oapi as lark
         builder = (lark.BaseRequest.builder().http_method(getattr(lark.HttpMethod, method))
                    .uri(path).token_types({lark.AccessTokenType.TENANT}))
         if body is not None:
             builder = builder.body(body)
-        response = await self._call(self.client.request, builder.build())
-        raw = response.raw
+        raw = await self._call(self._execute, builder.build())
         data = json.loads(raw.content)
         return HTTPResult(raw.status_code, data, dict(raw.headers or {}))
 

@@ -1004,6 +1004,10 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                     badge_txt = "Stopped" if en else "已停止"
                     badge_col = "neutral"
                     sub_txt = elapsed_txt
+                elif waiting:
+                    badge_txt = ("Choose" if phase.clarify_prompt else "Confirm") if en else ("待选择" if phase.clarify_prompt else "待确认")
+                    badge_col = "orange"
+                    sub_txt = "Waiting" if en else "等待确认"
                 elif tool_running:
                     running_entries = [t for k, t in phase.tools.items() if k != "approval" and t["state"] == "running"]
                     badge_txt = "Running" if en else "调用中"
