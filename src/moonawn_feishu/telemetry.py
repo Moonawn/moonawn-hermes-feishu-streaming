@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import re
+import sqlite3
 import threading
 import time
 
@@ -38,9 +39,14 @@ class DurationHistory:
 
     def samples(self, model, tools):
         # v1 pairs remain usable as a coarse prior, without inventing features.
+        if getattr(self.store, "closed", False):
+            return []
         key = self.key(model, tools)
-        legacy = (self.store.operation(key) or {}).get("samples", [])
-        current = (self.store.operation(key.replace("duration:", "duration-v2:", 1)) or {}).get("samples", [])
+        try:
+            legacy = (self.store.operation(key) or {}).get("samples", [])
+            current = (self.store.operation(key.replace("duration:", "duration-v2:", 1)) or {}).get("samples", [])
+        except sqlite3.ProgrammingError:
+            return []
         rows = {}
         for item in (legacy[-40:] + current[-HISTORY_LIMIT:]):
             row = dict(item) if isinstance(item, dict) else {"run": item[0], "elapsed": item[1]} if isinstance(item, list) and len(item) == 2 else {}
@@ -52,6 +58,8 @@ class DurationHistory:
     def record(self, run, model, tools, elapsed, *, shape=None):
         # Keep the v1 operation untouched so rolling back the plugin does not
         # require reverting a live database or exposing v2 records to v1 code.
+        if getattr(self.store, "closed", False):
+            return False
         key = self.key(model, tools).replace("duration:", "duration-v2:", 1)
         rows = self.samples(model, tools)
         if any(x.get("run") == run for x in rows) or not math.isfinite(elapsed) or elapsed < 1:
@@ -59,7 +67,10 @@ class DurationHistory:
         row = {"run": run, "elapsed": round(elapsed, 1)}
         if shape:
             row["shape"] = dict(shape)
-        self.store.save_operation(key, {"version": 2, "samples": (rows + [row])[-HISTORY_LIMIT:]})
+        try:
+            self.store.save_operation(key, {"version": 2, "samples": (rows + [row])[-HISTORY_LIMIT:]})
+        except sqlite3.ProgrammingError:
+            return False
         return True
 
     def estimate(self, model, tools, elapsed, *, shape=None):

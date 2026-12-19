@@ -1263,6 +1263,120 @@ def feishu_markdown_projection(text: str) -> str:
     return ("\n" if table_first or re.match(r"^#{1,6} \S", text) else "") + projected
 
 
+def _is_md_block_line(line: str) -> bool:
+    s = line.strip()
+    if not s:
+        return False
+    return (
+        bool(re.match(r"^#{1,6} \S", s))
+        or s.startswith(">")
+        or (s.startswith("|") and s.endswith("|"))
+        or s in {"---", "<hr>", "<hr/>", "<hr />"}
+        or bool(re.match(r"^(?:[-+*]|\d+[.)]) \S", s))
+    )
+
+
+def _canonical_feishu_prose_lines(part: str) -> list[str]:
+    """Normalize only lossless Feishu CardKit AST layout rewrites on prose lines.
+
+    Preserves every word, digit, CJK character, punctuation, table cell value,
+    heading/list/blockquote prefix, ordinary paragraph-to-paragraph blank lines,
+    and ordering verbatim; only normalizes:
+    - blank-line insertion/removal adjacent to Markdown block constructs
+      (headings, > blockquotes, pipe tables, lists, ---/<hr>, and segment edges)
+    - standalone horizontal rule ``---`` <-> ``<hr>``
+    - pipe-table alignment rule dash expansion (``|---|`` <-> ``| -------- |``)
+    """
+    raw_lines = [raw.rstrip() for raw in part.splitlines()]
+    # Normalize standalone block tokens first.
+    norm: list[str] = []
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped:
+            norm.append("")
+        elif stripped in {"---", "<hr>", "<hr/>", "<hr />"}:
+            norm.append("<hr>")
+        elif stripped.startswith("|") and stripped.endswith("|"):
+            cells = [c.strip() for c in stripped[1:-1].split("|")]
+            if cells and all(re.fullmatch(r":?-{3,}:?", c) for c in cells):
+                canon_cells = [
+                    (":" if c.startswith(":") else "") + "---" + (":" if c.endswith(":") else "")
+                    for c in cells
+                ]
+                norm.append("| " + " | ".join(canon_cells) + " |")
+            else:
+                norm.append(line)
+        else:
+            norm.append(line)
+
+    # Collapse blank lines ONLY when adjacent to a Markdown block construct or
+    # segment boundary (e.g. code fence edge); keep ordinary paragraph-to-paragraph
+    # blank lines intact so accidental paragraph joining still fails verification.
+    out: list[str] = []
+    n = len(norm)
+    for i, line in enumerate(norm):
+        if line != "":
+            out.append(line)
+            continue
+        # Find nearest previous and next non-empty lines
+        prev_ne = next((norm[j] for j in range(i - 1, -1, -1) if norm[j] != ""), None)
+        next_ne = next((norm[j] for j in range(i + 1, n) if norm[j] != ""), None)
+        if prev_ne is None or next_ne is None:
+            continue
+        if _is_md_block_line(prev_ne) or _is_md_block_line(next_ne):
+            continue
+        if not out or out[-1] != "":
+            out.append("")
+    return out
+
+
+def feishu_card_content_equivalent(observed: str, expected: str) -> bool:
+    """Verify lossless content equivalence under Feishu user_card_content AST round-trips.
+
+    Code blocks must match 100% verbatim (allowing only Feishu's known code-body
+    newline doubling). Prose blocks must preserve every single non-empty line's
+    exact characters in order, ignoring only Feishu's blank-line / <hr> / table-rule
+    serialization differences. Any truncated, dropped or mutated character fails.
+    """
+    if not observed or not expected:
+        return False
+    if observed == expected or observed == feishu_markdown_projection(expected):
+        return True
+    fence_re = re.compile(r"```[A-Za-z0-9_+.-]*\n[\s\S]*?```")
+    exp_blocks = list(fence_re.finditer(expected))
+    obs_blocks = list(fence_re.finditer(observed))
+    if len(exp_blocks) != len(obs_blocks):
+        return False
+
+    def _split(text: str, matches):
+        prose, codes = [], []
+        pos = 0
+        for m in matches:
+            prose.append(text[pos:m.start()])
+            codes.append(m.group())
+            pos = m.end()
+        prose.append(text[pos:])
+        return prose, codes
+
+    exp_prose, exp_codes = _split(expected, exp_blocks)
+    obs_prose, obs_codes = _split(observed, obs_blocks)
+
+    for ec, oc in zip(exp_codes, obs_codes):
+        if oc == ec:
+            continue
+        e_open, e_body = ec[:-3].split("\n", 1)
+        o_open, o_body = oc[:-3].split("\n", 1)
+        if e_open != o_open:
+            return False
+        if o_body != e_body and o_body != e_body.replace("\n", "\n\n"):
+            return False
+
+    for ep, op in zip(exp_prose, obs_prose):
+        if _canonical_feishu_prose_lines(op) != _canonical_feishu_prose_lines(ep):
+            return False
+    return True
+
+
 def fingerprint(card: dict) -> str:
     # Streaming closure is an independent transport state, not a body change.
     normalized = dict(card)

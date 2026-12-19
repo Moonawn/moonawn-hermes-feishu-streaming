@@ -7,8 +7,9 @@ import time
 from dataclasses import replace
 
 from .model import Conflict, Event, Identity, Phase, Route, digest
-from .render import (CardBudgetExceeded, body_text, chunks, feishu_markdown_projection, fingerprint,
-                     flow_frame_hash, opening_phrase, public_snapshot, render, structure_fingerprint)
+from .render import (CardBudgetExceeded, body_text, chunks, feishu_card_content_equivalent,
+                     feishu_markdown_projection, fingerprint, flow_frame_hash, opening_phrase,
+                     public_snapshot, render, structure_fingerprint)
 from .store import Store
 from .diagnostics import measure, observe
 from .trace import trace_scope, current_trace
@@ -78,7 +79,9 @@ class Engine:
             raise Conflict("read-back belongs to another route")
         if observation.body == text:
             return True
-        if observation.projection == "feishu_card" and observation.body == feishu_markdown_projection(text):
+        if observation.projection == "feishu_card" and (
+                observation.body == feishu_markdown_projection(text)
+                or feishu_card_content_equivalent(observation.body, text)):
             p.diagnostic = "markdown_projection_verified"
             return True
         return False
@@ -96,6 +99,8 @@ class Engine:
         async with lock:
             observe(self.observe, 'writer_lock', time.perf_counter() - waiting)
             p = self.phases[key]
+            if getattr(self.store, "closed", False):
+                return p
             if p.archived or p.delivery in {"withdrawn", "attention"} or self.clock() < p.retry_after:
                 return p
             before_state = p.encode()

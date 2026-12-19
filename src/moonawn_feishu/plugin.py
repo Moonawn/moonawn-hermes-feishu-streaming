@@ -15,6 +15,7 @@ import inspect
 import logging
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import time
 
@@ -46,6 +47,14 @@ class Dispatch:
     consumer: object = None
     native_only: bool = False
     source: object = None
+
+
+_SYNTHETIC_HEX_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _is_synthetic_reply_id(value) -> bool:
+    """Detect synthetic 32-hex IDs (e.g. tui_gateway injects) that Feishu rejects with 99992354."""
+    return isinstance(value, str) and bool(_SYNTHETIC_HEX_ID.fullmatch(value))
 
 
 def apply_feishu_send_time(event):
@@ -255,8 +264,14 @@ class ManagedConsumer:
                 setattr(agent, name, original)
         self._callback_restore.clear()
 
+    def _runtime_closed(self) -> bool:
+        if getattr(self.adapter, "_moonawn", None) is None:
+            return True
+        store = getattr(getattr(getattr(self.session, "runtime", None), "engine", None), "store", None)
+        return bool(getattr(store, "closed", False))
+
     def update_metrics(self, *, terminal=False, success=False):
-        if self.session.phase.terminal:
+        if self.session.phase.terminal or self._runtime_closed():
             return
         phase = self.session.phase
         if not (phase.body or phase.tools or self._progress or phase.create_attempted
@@ -274,12 +289,19 @@ class ManagedConsumer:
         if terminal or now >= self._metric_at:
             quiet = now - self._metric_activity_at
             interval = 10 if quiet >= 30 else 5 if quiet >= 10 else 2
-            value = self.telemetry.finish(success=success) if terminal else self.telemetry.snapshot()
+            try:
+                value = self.telemetry.finish(success=success) if terminal else self.telemetry.snapshot()
+            except sqlite3.ProgrammingError:
+                logger.warning("Moonawn telemetry skipped: delivery store closed during adapter teardown")
+                return
             waiting = phase.clarify_prompt or phase.status == "waiting" or value.get("waiting")
             self._metric_at = now + (10 if waiting else interval)
             if self._progress and not terminal:
                 value["progress"] = self._progress
-            self.session.emit("metrics", data=value)
+            try:
+                self.session.emit("metrics", data=value)
+            except sqlite3.ProgrammingError:
+                logger.warning("Moonawn metrics emit skipped: delivery store closed during adapter teardown")
 
     @property
     def message_id(self):
@@ -423,6 +445,9 @@ class ManagedConsumer:
     async def _finalize_from_host(self, text, *, failed=False):
         if self.trace:
             self.trace.mark('host_final')
+        if self._runtime_closed():
+            logger.warning("Moonawn finalize deferred to native send: delivery store closed mid-turn")
+            return False
         self._drain_mailbox()
         if not self._run_still_current():
             self.update_metrics(terminal=True)
@@ -469,6 +494,9 @@ class ManagedConsumer:
         self._loop = asyncio.get_running_loop()
         try:
             while True:
+                if self._runtime_closed():
+                    logger.warning("Moonawn stream consumer stopping cleanly: adapter disconnected mid-turn")
+                    return
                 if not self._run_still_current():
                     self.update_metrics(terminal=True)
                     await self._cancel_observed()
@@ -489,7 +517,7 @@ class ManagedConsumer:
                     return
                 await asyncio.sleep(.025)
         except asyncio.CancelledError:
-            if not self.mailbox.done or not self._run_still_current():
+            if not self._runtime_closed() and (not self.mailbox.done or not self._run_still_current()):
                 self.update_metrics(terminal=True)
                 await self._cancel_observed()
             raise
@@ -739,8 +767,13 @@ def adapter_class(native):
             from hermes_constants import get_hermes_home
             if Path(get_hermes_home()).resolve() != self._moonawn_home:
                 raise Conflict("multiplexed profiles require separate delivery runtimes")
+            thread_str = str(getattr(source, "thread_id", None) or "")
+            anchor_str = str(anchor or "")
+            if not thread_str and _is_synthetic_reply_id(anchor_str):
+                logger.warning("Dropping synthetic non-Feishu reply anchor before route creation")
+                anchor_str = ""
             route = Route(self._app_id, self._app_id, self._moonawn_profile, str(source.chat_id),
-                          str(getattr(source, "thread_id", None) or ""), str(anchor or ""))
+                          thread_str, anchor_str)
             controls = getattr(self, "_moonawn_controls", None)
             header = controls.display_snapshot(source) if controls else None
             identity = getattr(self, "_moonawn_identity", None) or {}
@@ -952,13 +985,18 @@ def adapter_class(native):
                 return result
             if (self._moonawn is None or dispatch is None or dispatch.adapter is not self or dispatch.native_only
                     or dispatch.scope.route.chat != chat_id or not (metadata or {}).get("notify")):
-                return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
+                safe_reply_to = reply_to
+                if not (metadata or {}).get("thread_id") and _is_synthetic_reply_id(safe_reply_to):
+                    logger.warning("Dropping synthetic non-Feishu reply_to on native send to prevent 99992354")
+                    safe_reply_to = None
+                return await super().send(chat_id, content, reply_to=safe_reply_to, metadata=metadata)
             from gateway.platforms.base import SendResult
             try:
                 reply = dispatch.session or self._moonawn.begin(dispatch.scope)
             except CapacityExceeded:
                 dispatch.native_only = True
-                return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
+                safe_reply_to = None if (not (metadata or {}).get("thread_id") and _is_synthetic_reply_id(reply_to)) else reply_to
+                return await super().send(chat_id, content, reply_to=safe_reply_to, metadata=metadata)
             dispatch.session = reply
             try:
                 consumer = dispatch.consumer
@@ -969,6 +1007,13 @@ def adapter_class(native):
             except Conflict:
                 return SendResult(success=False, error="Reply identity/final mismatch; explicit continuation required",
                                   raw_response={"moonawn_delivery_owner": reply.identity.key})
+            except sqlite3.ProgrammingError:
+                logger.warning("Moonawn delivery store closed mid-turn; falling back to native send")
+                safe_reply_to = None if (not (metadata or {}).get("thread_id") and _is_synthetic_reply_id(reply_to)) else reply_to
+                return await super().send(chat_id, content, reply_to=safe_reply_to, metadata=metadata)
+            if not confirmed and getattr(getattr(getattr(reply, "runtime", None), "engine", None), "store", None) and reply.runtime.engine.store.closed:
+                safe_reply_to = None if (not (metadata or {}).get("thread_id") and _is_synthetic_reply_id(reply_to)) else reply_to
+                return await super().send(chat_id, content, reply_to=safe_reply_to, metadata=metadata)
             return SendResult(success=confirmed, message_id=reply.phase.message_id or None,
                               error=None if confirmed else "Delivery retained by Moonawn; receipt reconciliation pending",
                               raw_response={"moonawn_delivery_owner": reply.identity.key})

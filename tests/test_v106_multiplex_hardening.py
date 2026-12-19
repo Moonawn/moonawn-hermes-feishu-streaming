@@ -490,5 +490,90 @@ class MultiplexRegistrationTests(unittest.TestCase):
         self.assertEqual(forwarded, [{"thread_id": "omt_1"}])
 
 
+class StreamResilienceRegressionTests(unittest.TestCase):
+    def test_closed_store_during_midturn_disconnect_never_crashes_telemetry_or_history(self):
+        from moonawn_feishu.telemetry import DurationHistory, TurnTelemetry
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "delivery.db")
+            history = DurationHistory(store, "ns")
+            self.assertFalse(store.closed)
+            store.close()
+            self.assertTrue(store.closed)
+            # Idempotent second close and safe reads/writes after teardown
+            store.close()
+            self.assertEqual(history.samples("openai/gpt", []), [])
+            self.assertFalse(history.record("r1", "openai/gpt", [], 12.0))
+            tel = TurnTelemetry(history, "turn-1")
+            snap = tel.snapshot()
+            self.assertEqual(snap["eta"]["state"], "cold")
+
+    def test_feishu_card_content_equivalent_accepts_blockquote_table_hr_layout_and_rejects_mutations(self):
+        from moonawn_feishu.render import feishu_card_content_equivalent
+        expected = (
+            "## 一、核心对比\n\n"
+            "| 维度 | 直播 IP | 达人 IP |\n"
+            "|---|---|---|\n"
+            "| 核心 | 转化 | 审美 |\n\n"
+            "> 这是一段引用说明。\n\n"
+            "---\n\n"
+            "```python\n"
+            "def f():\n"
+            "    return 42\n"
+            "```\n\n"
+            "- 第一条\n"
+            "- 第二条"
+        )
+        # Simulated Feishu CardKit AST round-trip: stretched table rule, <hr>,
+        # shifted blank lines around > blockquote, and doubled code newlines.
+        observed_ok = (
+            "\n## 一、核心对比\n\n"
+            "| 维度 | 直播 IP | 达人 IP |\n"
+            "| -------- | -------- | -------- |\n"
+            "| 核心 | 转化 | 审美 |\n"
+            "> 这是一段引用说明。\n"
+            "<hr>\n"
+            "```python\n"
+            "def f():\n\n"
+            "    return 42\n\n"
+            "```\n"
+            "- 第一条\n"
+            "- 第二条\n"
+        )
+        self.assertTrue(feishu_card_content_equivalent(observed_ok, expected))
+        # Any mutated cell, dropped char, or changed code MUST still fail!
+        self.assertFalse(feishu_card_content_equivalent(observed_ok.replace("审美", "流量"), expected))
+        self.assertFalse(feishu_card_content_equivalent(observed_ok.replace("42", "43"), expected))
+        self.assertFalse(feishu_card_content_equivalent(observed_ok.replace("- 第二条", ""), expected))
+
+    def test_synthetic_non_feishu_reply_to_is_sanitized_on_native_send_only(self):
+        from moonawn_feishu.plugin import _is_synthetic_reply_id, adapter_class
+
+        self.assertTrue(_is_synthetic_reply_id("cd85cd94d09d445ab90d13e30e837a24"))
+        self.assertFalse(_is_synthetic_reply_id("om_da50000000000000dfe"))
+        self.assertFalse(_is_synthetic_reply_id("anchor-1"))
+
+        seen = []
+
+        class _Base:
+            async def send(self, chat_id, content, reply_to=None, metadata=None):
+                seen.append((chat_id, reply_to, metadata))
+                return "sent"
+
+        sub_cls = adapter_class(_Base)
+        inst = sub_cls.__new__(sub_cls)
+        inst._moonawn = None
+
+        # Non-thread send with synthetic 32-hex reply_to drops reply_to
+        asyncio.run(inst.send("oc_1", "hello", reply_to="cd85cd94d09d445ab90d13e30e837a24", metadata={}))
+        # Legitimate om_ reply_to is preserved
+        asyncio.run(inst.send("oc_1", "hello", reply_to="om_valid123", metadata={}))
+        # Thread send keeps anchor untouched so it never escapes its topic
+        asyncio.run(inst.send("oc_1", "hello", reply_to="cd85cd94d09d445ab90d13e30e837a24", metadata={"thread_id": "omt_1"}))
+
+        self.assertEqual(seen[0][1], None)
+        self.assertEqual(seen[1][1], "om_valid123")
+        self.assertEqual(seen[2][1], "cd85cd94d09d445ab90d13e30e837a24")
+
+
 if __name__ == "__main__":
     unittest.main()

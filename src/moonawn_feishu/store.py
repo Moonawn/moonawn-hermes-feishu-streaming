@@ -31,6 +31,7 @@ class Store:
             self._owner.close()
             raise RuntimeError("another dispatcher already owns this journal") from None
         self._mutex = threading.RLock()
+        self._closed = False
         self.db = sqlite3.connect(path, check_same_thread=False)
         tables = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         application_id = self.db.execute("PRAGMA application_id").fetchone()[0]
@@ -118,6 +119,16 @@ class Store:
             target.close()
         os.chmod(destination, 0o600)
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
     def close(self):
-        self.db.close()
-        self._owner.close()
+        with self._mutex:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self.db.close()
+            finally:
+                self._owner.close()
